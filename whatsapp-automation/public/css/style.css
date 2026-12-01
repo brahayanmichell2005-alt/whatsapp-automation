@@ -2010,3 +2010,211 @@ html.dark .views .wa-bubble { background: #ffffff !important; border: 1px solid 
 /* Burbuja de adjuntos enviados desde el panel */
 .views .bubble .media-wrap { margin-bottom: 4px; }
 .views .bubble .bubble-file { display: inline-flex; align-items: center; gap: 6px; }
+
+/* ====================================================================
+   ADAPTABILIDAD AL ZOOM Y A PANTALLAS PEQUENAS (dic 2026)
+   ------------------------------------------------------------------
+   El zoom del navegador cambia el tamano de los pixeles CSS: 125 % en
+   una pantalla de 1366 px equivale a un viewport de ~1093 px. Por eso
+   el layout no debe depender de anchos/altos fijos. Esta capa final:
+   - hace fluidos el sidebar, la topbar y las tarjetas (clamp/minmax);
+   - permite scroll horizontal SOLO dentro de las tablas;
+   - evita que modales, chat y Nova se salgan del viewport;
+   - conserva colores, tipografias y proporciones originales.
+   ==================================================================== */
+
+/* Nunca permitir que un hijo flexible empuje el layout fuera de pantalla */
+.layout,
+.main-wrap,
+.views,
+.tab-panel,
+.card,
+.section-head,
+.modal,
+.modal-body,
+.modal-foot,
+.chat-layout,
+.chat-main,
+.chat-context,
+.camp-layout,
+.bot-grid { min-width: 0; }
+
+/* El scroll horizontal global se reserva solo a las tablas.
+   Se usa `clip` (no `hidden`) para no crear un contenedor de scroll que
+   romperia el `position: sticky` de la topbar. */
+html { max-width: 100%; }
+body { max-width: 100%; overflow-x: clip; }
+
+/* ---------- Sidebar y topbar fluidos ---------- */
+@media (min-width: 1024px) {
+  .sidebar {
+    width: clamp(214px, 18vw, 260px);
+    height: 100vh;
+    height: 100dvh;
+    max-height: 100dvh;
+  }
+}
+.topbar {
+  height: auto;
+  min-height: 60px;
+  padding: 8px clamp(14px, 2vw, 24px);
+  flex-wrap: wrap;
+}
+.crumb { min-width: 0; flex: 1 1 auto; }
+.crumb #crumb-view { overflow: hidden; text-overflow: ellipsis; }
+.top-actions { flex: 0 0 auto; margin-left: auto; }
+
+.views { padding: clamp(12px, 2vw, 24px); }
+.app-footer { padding: 12px clamp(14px, 2vw, 24px); }
+
+/* ---------- Tarjetas y cabeceras de seccion ---------- */
+.card { padding: clamp(14px, 2vw, 20px); }
+.section-head { flex-wrap: wrap; }
+.section-head > .btn-row,
+.section-head > .top-btn { margin-left: auto; }
+.btn-row { min-width: 0; }
+
+/* Grids que reparten el espacio disponible sin desbordarse */
+.telemetry-grid { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
+.funnel-grid { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+@media (min-width: 900px) {
+  /* En escritorio se conservan las 3 columnas del embudo original */
+  .funnel-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+/* ---------- Tablas: cada una mide lo necesario y su caja hace scroll ---------- */
+.table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.data-table { width: 100%; }
+.data-table td { overflow-wrap: break-word; }
+#table-products td:nth-child(2) { word-break: normal; }
+
+#table-rules         { min-width: 700px; }
+#table-customers     { min-width: 860px; }
+#table-products      { min-width: 960px; }
+#table-conversations { min-width: 700px; }
+#table-queue         { min-width: 720px; }
+#table-scheduled     { min-width: 760px; }
+#table-logs          { min-width: 680px; }
+
+#table-products td:nth-child(3) { min-width: 160px; white-space: normal; }
+#table-products td:nth-child(7) { max-width: 340px; white-space: normal; }
+
+/* ---------- Formularios, modales y botones ---------- */
+.list-toolbar input[type='search'] { min-width: min(200px, 100%); }
+.modal-overlay { padding: clamp(10px, 2vw, 16px); }
+.modal { max-height: 92vh; max-height: 92dvh; }
+.modal-head { min-width: 0; }
+.modal-head h3 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.modal-foot { flex-wrap: wrap; }
+.modal-foot .btn { flex: 0 1 auto; }
+
+/* ---------- Chat en vivo: columnas elasticas, sin aplastar el centro ---------- */
+.chat-toolbar { flex-wrap: wrap; }
+.chat-toolbar input[type='search'] { min-width: min(220px, 100%); }
+.chat-layout {
+  height: calc(100vh - 210px);
+  height: calc(100dvh - 210px);
+  min-height: 420px;
+}
+.chat-header { flex-wrap: wrap; }
+.chat-header-actions { flex-wrap: wrap; justify-content: flex-end; }
+.chat-more-menu { max-width: calc(100vw - 32px); }
+.attach-menu { max-width: calc(100vw - 32px); }
+
+@media (min-width: 900px) {
+  .chat-layout {
+    grid-template-columns: minmax(220px, 300px) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .chat-list { border-bottom: none; border-right: 1px solid var(--border); }
+}
+/* El panel de contexto se oculta solo cuando las 3 columnas dejarian el
+   centro demasiado estrecho; en cuanto hay ancho real vuelve a mostrarse. */
+@media (min-width: 900px) and (max-width: 1199px) {
+  .chat-context { display: none; }
+}
+@media (min-width: 1200px) {
+  .chat-layout {
+    grid-template-columns: minmax(210px, 290px) minmax(0, 1fr) minmax(210px, 280px);
+  }
+  .chat-context { display: block; border-top: none; border-left: 1px solid var(--border); }
+}
+/* Entre 1200 y 1399 conviene estrechar los paneles laterales para que la
+   conversacion conserve un ancho comodo; por encima se usan los originales. */
+@media (min-width: 1200px) and (max-width: 1399px) {
+  .chat-layout {
+    grid-template-columns: minmax(200px, 240px) minmax(0, 1fr) minmax(190px, 230px);
+  }
+}
+
+/* ---------- Nova (chat flotante) siempre dentro del viewport ---------- */
+#ai-widget { right: clamp(10px, 2vw, 18px); bottom: clamp(10px, 2vw, 18px); }
+.ai-chat {
+  width: min(360px, calc(100vw - 24px));
+  height: min(520px, calc(100vh - 120px));
+  height: min(520px, calc(100dvh - 120px));
+}
+
+/* ---------- Imagenes y miniaturas acotadas al ancho disponible ---------- */
+.bubble-img { max-width: min(220px, 70vw); }
+.bubble-video { max-width: min(240px, 76vw); }
+#qr-container img { max-width: min(240px, 80vw); }
+
+/* ---------- Login: si la ventana es baja, el formulario se desplaza ---------- */
+.login-screen { min-height: 100vh; min-height: 100dvh; }
+.login-form {
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+}
+
+/* ---------- Ajustes finos por tamano efectivo (zoom alto = ancho menor) ---------- */
+@media (max-width: 1023px) {
+  .sb-brand { padding: 12px 16px; }
+  .top-actions .btn { height: 30px; padding: 0 12px; font-size: 0.72rem; }
+  .chat-layout { height: calc(100vh - 250px); height: calc(100dvh - 250px); min-height: 360px; }
+}
+@media (max-width: 899px) {
+  /* En pantallas estrechas (o zoom alto) el chat deja de tener alto fijo:
+     la pagina hace scroll y la lista, la conversacion y el contexto se
+     apilan sin recortarse. */
+  .chat-layout {
+    height: auto;
+    min-height: 0;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(110px, 24vh) minmax(320px, 58vh) auto;
+  }
+  .chat-main { min-height: 320px; }
+  .chat-list { border-bottom: 1px solid var(--border); border-right: none; }
+  .chat-context {
+    display: block;
+    max-height: 42vh;
+    border-top: 1px solid var(--border);
+    border-left: none;
+  }
+}
+@media (max-width: 639px) {
+  .card { padding: 12px; }
+  .section-head h2 { font-size: 0.92rem; }
+  .kpi { padding: 12px 14px; }
+  .kpi-num { font-size: 1.45rem; }
+  .data-table { font-size: 0.74rem; }
+  .data-table thead th,
+  .data-table tbody td { padding: 8px 9px; }
+  .table-pager { justify-content: center; }
+  .table-pager .pager-controls { width: 100%; justify-content: center; }
+}
+@media (max-width: 420px) {
+  .modal-foot { flex-direction: column-reverse; align-items: stretch; }
+  .modal-foot .btn {
+    width: 100%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+}
