@@ -175,4 +175,62 @@ async function remove(id) {
   return rowCount > 0;
 }
 
-module.exports = { ensureReady, search, list, getById, create, update, remove };
+// Paginacion real del panel: el filtro se resuelve en SQL y solo se trae la
+// pagina pedida (LIMIT/OFFSET). `list()` se mantiene para la IA, que necesita
+// el catalogo completo; la tabla del panel usa esta funcion.
+async function listPaginated({ limit = 10, offset = 0, search = '' } = {}) {
+  await ensureReady();
+  const term = String(search || '').trim();
+  const params = [];
+  let where = '';
+  if (term) {
+    params.push(`%${term}%`);
+    const p = `$${params.length}`;
+    where = `WHERE (name ILIKE ${p} OR code ILIKE ${p} OR producto ILIKE ${p}
+                    OR description ILIKE ${p} OR unit_measure ILIKE ${p})`;
+  }
+
+  const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 10, 1), 100);
+  const safeOffset = Math.max(parseInt(offset, 10) || 0, 0);
+
+  const totalRes = await pool.query(`SELECT COUNT(*)::int AS total FROM products ${where}`, params);
+  const total = totalRes.rows[0] ? totalRes.rows[0].total : 0;
+
+  const { rows } = await pool.query(
+    `SELECT * FROM products ${where}
+     ORDER BY id ASC
+     LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+    [...params, safeLimit, safeOffset]
+  );
+
+  return { items: rows, total, limit: safeLimit, offset: safeOffset };
+}
+
+// Total del catalogo completo (sin filtros), para la confirmacion del borrado.
+async function countAll() {
+  await ensureReady();
+  const { rows } = await pool.query('SELECT COUNT(*)::int AS total FROM products');
+  return rows[0] ? rows[0].total : 0;
+}
+
+// Elimina TODO el catalogo en una sola sentencia atomica. Solo toca la tabla
+// `products`: no hay claves foraneas que la unan a clientes, pedidos, ventas,
+// garantias ni al resto del CRM, asi que esos registros quedan intactos.
+async function removeAll() {
+  await ensureReady();
+  const { rowCount } = await pool.query('DELETE FROM products');
+  return rowCount || 0;
+}
+
+module.exports = {
+  ensureReady,
+  search,
+  list,
+  listPaginated,
+  countAll,
+  getById,
+  create,
+  update,
+  remove,
+  removeAll,
+};

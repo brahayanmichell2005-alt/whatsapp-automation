@@ -623,6 +623,19 @@ select option { background: var(--surface); color: var(--text); }
 .mono-table td:nth-child(4) { font-family: var(--font-sans); }
 .data-table .btn { padding: 6px 12px; font-size: 0.7rem; }
 
+/* Paginacion del catalogo (debajo de la tabla) */
+.table-pager {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 10px; margin-top: 12px; font-size: 0.72rem; color: var(--text-2);
+}
+.table-pager .pager-info { color: var(--muted); }
+.table-pager .pager-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.table-pager .pager-size { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.table-pager .pager-size select { width: auto; padding: 5px 26px 5px 8px; font-size: 0.72rem; }
+.table-pager .pager-page { font-family: var(--mono); font-size: 0.68rem; min-width: 104px; text-align: center; }
+.table-pager .btn { padding: 6px 12px; font-size: 0.7rem; }
+.table-pager .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
 /* Catalogo: ID, miniatura y selector de imagen del producto */
 .data-table td.prod-id { font-family: var(--mono); color: var(--muted); white-space: nowrap; }
 .prod-thumb {

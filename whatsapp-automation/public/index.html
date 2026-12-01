@@ -379,6 +379,7 @@
                   <input type="file" id="prod-import-file" accept=".xlsx,.csv,.txt,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" hidden />
                   <button type="button" id="btn-prod-import" class="btn btn-secondary" title="Importa el catálogo desde tu plantilla de Excel (.xlsx o .csv): ID_Unico, producto, Descripcion, PRECIO COSTO, CANTIDAD/unitario, precio venta/uni, precio venta/Caja, cantida/dCaja, Und.Medida, imagen">📤 Importar Excel</button>
                   <button type="button" id="btn-prod-export" class="btn btn-secondary" title="Descarga el catálogo con la plantilla de Excel, sin imágenes, para editarlo y volver a importarlo">⬇️ Exportar Excel</button>
+                  <button type="button" id="btn-prod-delete-all" class="btn btn-danger" title="Elimina todos los productos del catálogo (no afecta clientes, pedidos ni ventas)">🗑️ Eliminar todo</button>
                   <button type="button" id="btn-prod-reload" class="top-btn" title="Actualizar">⟳</button>
                   <button type="button" id="btn-prod-new" class="btn btn-primary">＋ Nuevo producto</button>
                 </div>
@@ -392,6 +393,21 @@
                   <thead><tr><th>ID</th><th>Imagen</th><th>Producto</th><th>Precio costo</th><th>Precio venta</th><th>Stock</th><th>Descripción</th><th>Estado</th><th>Acciones</th></tr></thead>
                   <tbody></tbody>
                 </table>
+              </div>
+              <div class="table-pager" id="prod-pager">
+                <div class="pager-info" id="prod-pager-info">Mostrando 0-0 de 0 productos</div>
+                <div class="pager-controls">
+                  <label class="pager-size" for="prod-page-size">
+                    <span>Por página</span>
+                    <select id="prod-page-size">
+                      <option value="10" selected>10</option>
+                      <option value="20">20</option>
+                    </select>
+                  </label>
+                  <button type="button" class="btn btn-secondary" id="prod-prev" disabled>Anterior</button>
+                  <span class="pager-page" id="prod-page-label">Página 1 de 1</span>
+                  <button type="button" class="btn btn-secondary" id="prod-next" disabled>Siguiente</button>
+                </div>
               </div>
             </div>
           </section>

@@ -3,6 +3,7 @@
 // se guarda aqui sale vivo en las conversaciones de WhatsApp.
 
 const productModel = require('../models/product.model');
+const { getPagination } = require('../utils/pagination');
 
 function cleanText(v, max) {
   if (v === undefined || v === null) return null;
@@ -32,8 +33,50 @@ function parseImage(v) {
 
 async function list(req, res, next) {
   try {
-    const items = await productModel.list();
-    res.json(items);
+    const { limit, offset } = getPagination(req, { defaultLimit: 10, maxLimit: 50 });
+    const search = String(req.query.search || '').trim().slice(0, 120);
+    const { items, total } = await productModel.listPaginated({ limit, offset, search });
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    res.json({
+      items,
+      total,
+      limit,
+      offset,
+      page: Math.floor(offset / limit) + 1,
+      pageSize: limit,
+      totalPages,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// Catalogo completo, solo para exportar a Excel (no se usa en la tabla).
+async function listAll(req, res, next) {
+  try {
+    res.json(await productModel.list());
+  } catch (err) {
+    next(err);
+  }
+}
+
+// Total real del catalogo, sin importar la busqueda activa.
+async function count(req, res, next) {
+  try {
+    res.json({ total: await productModel.countAll() });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// Borrado masivo: restringido al administrador y limitado a la tabla products.
+async function removeAll(req, res, next) {
+  try {
+    if (!req.user || req.user.role !== 'ADMIN') {
+      return res.status(403).json({ error: 'Solo el administrador puede vaciar el catalogo' });
+    }
+    const deleted = await productModel.removeAll();
+    res.json({ ok: true, deleted });
   } catch (err) {
     next(err);
   }
@@ -107,4 +150,4 @@ async function remove(req, res, next) {
   }
 }
 
-module.exports = { list, create, update, remove };
+module.exports = { list, listAll, count, create, update, remove, removeAll };

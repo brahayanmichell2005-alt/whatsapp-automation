@@ -23,6 +23,19 @@ function getAuthToken() {
   return localStorage.getItem(TOKEN_STORAGE_KEY) || null;
 }
 
+// Rol del usuario de la sesion (el backend tambien lo valida en cada accion
+// sensible; esto solo sirve para ocultar botones que no le corresponden).
+function getAuthRole() {
+  try {
+    const token = getAuthToken();
+    if (!token) return null;
+    const payload = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    return JSON.parse(atob(payload)).role || null;
+  } catch (err) {
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------
 // Fetch autenticado
 // ---------------------------------------------------------------------
@@ -1944,7 +1957,16 @@ async function togglePin() {
 // Catalogo de productos (pestaña Catálogo): CRUD real contra la tabla
 // `products`, la misma que la IA consulta para responder precios/stock.
 // ---------------------------------------------------------------------
-const productsState = { items: [], editingId: null, filter: '', imageDraft: null };
+const productsState = {
+  items: [],
+  editingId: null,
+  filter: '',
+  imageDraft: null,
+  page: 1,
+  pageSize: 10,
+  total: 0,
+  totalPages: 1,
+};
 
 // Convierte un archivo de imagen en una miniatura JPEG liviana (data URL)
 // para guardarla dentro del catalogo sin depender de un servicio externo.
@@ -1998,27 +2020,72 @@ async function loadProducts() {
   if (!tbody) return;
   tbody.innerHTML = '<tr><td colspan="9">Cargando...</td></tr>';
   try {
-    productsState.items = (await apiFetch('/api/products')) || [];
-    renderProducts();
-    const badge = document.getElementById('products-count-badge');
-    if (badge) {
-      badge.textContent = String(productsState.items.length);
-      badge.hidden = productsState.items.length === 0;
+    // Paginacion real: la API devuelve solo la pagina pedida y el total.
+    const params = new URLSearchParams({
+      limit: String(productsState.pageSize),
+      offset: String((productsState.page - 1) * productsState.pageSize),
+    });
+    const term = productsState.filter.trim();
+    if (term) params.set('search', term);
+
+    const data = await apiFetch(`/api/products?${params.toString()}`);
+    const items = Array.isArray(data) ? data : (data && data.items) || [];
+    const total = Array.isArray(data) ? data.length : Number(data && data.total) || 0;
+    const totalPages = Math.max(
+      1,
+      Array.isArray(data)
+        ? 1
+        : Number(data && data.totalPages) || Math.ceil(total / productsState.pageSize) || 1
+    );
+
+    productsState.items = items;
+    productsState.total = total;
+    productsState.totalPages = totalPages;
+
+    // Tras borrar lo ultimo de la pagina, retrocede a la ultima pagina valida.
+    if (productsState.page > totalPages) {
+      productsState.page = totalPages;
+      return loadProducts();
     }
+
+    renderProducts();
+    updateProductsPager();
+    const badge = document.getElementById('products-count-badge');
+    if (badge && !term) {
+      // En el sidebar se muestra el total del catalogo, no el de la busqueda.
+      badge.textContent = String(total);
+      badge.hidden = total === 0;
+    }
+    // El borrado masivo es exclusivo del administrador (el backend lo valida).
+    const btnDeleteAll = document.getElementById('btn-prod-delete-all');
+    if (btnDeleteAll) btnDeleteAll.hidden = getAuthRole() !== 'ADMIN';
   } catch (err) {
     tbody.innerHTML = `<tr><td colspan="9">Error: ${esc(err.message)}</td></tr>`;
   }
 }
 
+function updateProductsPager() {
+  const info = document.getElementById('prod-pager-info');
+  const label = document.getElementById('prod-page-label');
+  const prev = document.getElementById('prod-prev');
+  const next = document.getElementById('prod-next');
+  const size = document.getElementById('prod-page-size');
+  const total = productsState.total;
+  const from = total === 0 ? 0 : (productsState.page - 1) * productsState.pageSize + 1;
+  const to = Math.min(productsState.page * productsState.pageSize, total);
+  if (info) info.textContent = `Mostrando ${from}-${to} de ${total} producto${total === 1 ? '' : 's'}`;
+  if (label) label.textContent = `Página ${productsState.page} de ${productsState.totalPages}`;
+  if (prev) prev.disabled = productsState.page <= 1;
+  if (next) next.disabled = productsState.page >= productsState.totalPages;
+  if (size) size.value = String(productsState.pageSize);
+}
+
 function renderProducts() {
   const tbody = document.querySelector('#table-products tbody');
   if (!tbody) return;
-  const filtro = productsState.filter.trim().toLowerCase();
-  const visibles = productsState.items.filter((p) => {
-    if (!filtro) return true;
-    return [p.id, p.code, p.name, p.cost, p.price, p.box_price, p.unit_measure, p.stock, p.description]
-      .some((v) => String(v || '').toLowerCase().includes(filtro));
-  });
+  // La API ya devolvio solo la pagina actual (y encontro las coincidencias en
+  // todo el catalogo), asi que aqui se pinta tal cual, sin filtrar de nuevo.
+  const visibles = productsState.items;
   tbody.innerHTML =
     visibles
       .map(
@@ -2045,7 +2112,12 @@ function renderProducts() {
           </td>
         </tr>`
       )
-      .join('') || '<tr><td colspan="9">Sin productos todavía. Agrega el primero con "＋ Nuevo producto".</td></tr>';
+      .join('') ||
+    `<tr><td colspan="9">${
+      productsState.filter.trim()
+        ? 'No hay productos que coincidan con la búsqueda.'
+        : 'Sin productos todavía. Agrega el primero con "＋ Nuevo producto".'
+    }</td></tr>`;
 
   tbody.querySelectorAll('[data-prod-img]').forEach((btn) =>
     btn.addEventListener('click', () => openProductModal(Number(btn.dataset.prodImg)))
@@ -2403,26 +2475,33 @@ function mapProductTableRows(rows) {
     .filter(Boolean);
 }
 
-function findProductForTableRow(row) {
+// Trae el catalogo completo UNA sola vez para importar/exportar. La tabla usa
+// paginacion, pero Excel necesita ver todos los productos, no solo la pagina.
+async function loadAllProductsForIO() {
+  const data = await apiFetch('/api/products/all');
+  return Array.isArray(data) ? data : (data && data.items) || [];
+}
+
+function findProductForTableRow(row, items = productsState.items) {
   if (row.interno) {
-    const byId = productsState.items.find((p) => Number(p.id) === row.interno);
+    const byId = items.find((p) => Number(p.id) === row.interno);
     if (byId) return byId;
   }
   const code = csvHeaderKey(row.code);
   if (code) {
-    const byCode = productsState.items.find((p) => csvHeaderKey(p.code) === code);
+    const byCode = items.find((p) => csvHeaderKey(p.code) === code);
     if (byCode) return byCode;
   }
   const producto = csvHeaderKey(row.producto);
   if (producto) {
-    const byProducto = productsState.items.find((p) => csvHeaderKey(p.producto) === producto);
+    const byProducto = items.find((p) => csvHeaderKey(p.producto) === producto);
     if (byProducto) return byProducto;
   }
   const name = csvHeaderKey(row.name);
-  return productsState.items.find((p) => csvHeaderKey(p.name) === name) || null;
+  return items.find((p) => csvHeaderKey(p.name) === name) || null;
 }
 
-function exportProductsCsv() {
+async function exportProductsCsv() {
   const header = [
     'ID_Unico',
     'producto',
@@ -2436,7 +2515,8 @@ function exportProductsCsv() {
     'imagen',
   ];
   const lines = [header.map(csvCell).join(';')];
-  [...productsState.items]
+  const todos = await loadAllProductsForIO();
+  [...todos]
     .sort((a, b) => Number(a.id) - Number(b.id))
     .forEach((p) => {
       // La columna "producto" queda tal cual la maneja el usuario (vacia si el
@@ -2475,7 +2555,7 @@ function exportProductsCsv() {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
-  return productsState.items.length;
+  return todos.length;
 }
 
 async function importProductsFile(file, options = {}) {
@@ -2485,6 +2565,9 @@ async function importProductsFile(file, options = {}) {
     throw new Error('No se encontraron productos. El archivo debe tener la columna "producto" o "Descripcion".');
   }
 
+  // Se compara contra TODO el catalogo (una sola consulta), no solo la pagina
+  // visible, para actualizar los productos existentes en vez de duplicarlos.
+  const existentes = await loadAllProductsForIO();
   const resumen = { creados: 0, actualizados: 0, omitidos: 0, errores: [] };
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
@@ -2492,7 +2575,7 @@ async function importProductsFile(file, options = {}) {
       status.classList.remove('hidden');
       status.innerHTML = `⏳ Importando ${i + 1} de ${rows.length}... (✅ ${resumen.creados} nuevos · ♻️ ${resumen.actualizados} actualizados)`;
     }
-    const existente = findProductForTableRow(row);
+    const existente = findProductForTableRow(row, existentes);
     const body = {
       producto: row.producto,
       name: row.name,
@@ -2508,10 +2591,16 @@ async function importProductsFile(file, options = {}) {
     body.active = csvActiveValue(row.active, existente ? existente.active === true : true);
     try {
       if (existente) {
-        await apiFetch(`/api/products/${existente.id}`, { method: 'PUT', body: JSON.stringify(body) });
+        const guardado = await apiFetch(`/api/products/${existente.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(body),
+        });
+        const i = existentes.findIndex((p) => Number(p.id) === Number(existente.id));
+        if (i >= 0 && guardado) existentes[i] = guardado;
         resumen.actualizados += 1;
       } else {
-        await apiFetch('/api/products', { method: 'POST', body: JSON.stringify(body) });
+        const creado = await apiFetch('/api/products', { method: 'POST', body: JSON.stringify(body) });
+        if (creado) existentes.push(creado);
         resumen.creados += 1;
       }
     } catch (err) {
@@ -2528,10 +2617,42 @@ async function importProductsFile(file, options = {}) {
 // Eventos del catalogo (elementos fijos, se enganchan una sola vez).
 (function initProductsEvents() {
   const search = document.getElementById('prod-search');
-  if (search) search.addEventListener('input', () => {
-    productsState.filter = search.value;
-    renderProducts();
-  });
+  if (search) {
+    let timer = null;
+    search.addEventListener('input', () => {
+      productsState.filter = search.value;
+      productsState.page = 1;
+      // Pequeno retardo para no consultar en cada tecla.
+      clearTimeout(timer);
+      timer = setTimeout(loadProducts, 300);
+    });
+  }
+
+  const pageSize = document.getElementById('prod-page-size');
+  if (pageSize) {
+    pageSize.addEventListener('change', () => {
+      productsState.pageSize = Number(pageSize.value) === 20 ? 20 : 10;
+      productsState.page = 1;
+      loadProducts();
+    });
+  }
+  const btnPrev = document.getElementById('prod-prev');
+  if (btnPrev) {
+    btnPrev.addEventListener('click', () => {
+      if (productsState.page <= 1) return;
+      productsState.page -= 1;
+      loadProducts();
+    });
+  }
+  const btnNext = document.getElementById('prod-next');
+  if (btnNext) {
+    btnNext.addEventListener('click', () => {
+      if (productsState.page >= productsState.totalPages) return;
+      productsState.page += 1;
+      loadProducts();
+    });
+  }
+
   const btnNew = document.getElementById('btn-prod-new');
   if (btnNew) btnNew.addEventListener('click', () => openProductModal(null));
   const btnReload = document.getElementById('btn-prod-reload');
@@ -2566,14 +2687,85 @@ async function importProductsFile(file, options = {}) {
   });
 
   const btnExport = document.getElementById('btn-prod-export');
-  if (btnExport) btnExport.addEventListener('click', () => {
-    const total = exportProductsCsv();
+  if (btnExport) btnExport.addEventListener('click', async () => {
     const status = document.getElementById('prod-import-status');
-    if (status) {
-      status.classList.remove('hidden');
-      status.innerHTML = `✅ Catálogo exportado: ${total} producto${total === 1 ? '' : 's'} (sin imágenes) en un archivo que Excel abre directamente.`;
+    const original = btnExport.textContent;
+    btnExport.disabled = true;
+    btnExport.textContent = 'Exportando...';
+    try {
+      const total = await exportProductsCsv();
+      if (status) {
+        status.classList.remove('hidden');
+        status.innerHTML = `✅ Catálogo exportado: ${total} producto${total === 1 ? '' : 's'} (sin imágenes) en un archivo que Excel abre directamente.`;
+      }
+    } catch (err) {
+      if (status) {
+        status.classList.remove('hidden');
+        status.innerHTML = `⚠️ ${esc(err.message)}`;
+      } else {
+        alert(err.message);
+      }
+    } finally {
+      btnExport.disabled = false;
+      btnExport.textContent = original;
     }
   });
+
+  const btnDeleteAll = document.getElementById('btn-prod-delete-all');
+  if (btnDeleteAll) {
+    btnDeleteAll.addEventListener('click', async () => {
+      if (getAuthRole() !== 'ADMIN') {
+        alert('Solo el administrador autorizado puede eliminar todo el catálogo.');
+        return;
+      }
+      const status = document.getElementById('prod-import-status');
+      btnDeleteAll.disabled = true;
+      try {
+        // Se consulta el total real (sin filtros) para avisar con exactitud.
+        const { total } = await apiFetch('/api/products/count');
+        if (!total) {
+          alert('El catálogo ya está vacío.');
+          return;
+        }
+        const plural = total === 1 ? '' : 's';
+        const primera = window.confirm(
+          `Se eliminarán TODOS los ${total} producto${plural} del catálogo.\n\n` +
+            'No se borrarán clientes, pedidos, ventas, garantías ni otros registros del CRM.\n\n' +
+            '¿Deseas continuar?'
+        );
+        if (!primera) return;
+        const segunda = window.confirm(
+          `Última confirmación: ¿borrar definitivamente ${total} producto${plural}?\n\n` +
+            'Esta acción no se puede deshacer.'
+        );
+        if (!segunda) return;
+
+        if (status) {
+          status.classList.remove('hidden');
+          status.innerHTML = '⏳ Eliminando todo el catálogo...';
+        }
+        const r = await apiFetch('/api/products', { method: 'DELETE' });
+        productsState.page = 1;
+        productsState.filter = '';
+        const searchEl = document.getElementById('prod-search');
+        if (searchEl) searchEl.value = '';
+        await loadProducts();
+        const borrados = r && r.deleted != null ? r.deleted : total;
+        if (status) {
+          status.innerHTML = `✅ Catálogo vaciado: se eliminaron ${borrados} producto${borrados === 1 ? '' : 's'}. Los clientes, pedidos, ventas y demás registros del CRM quedaron intactos.`;
+        }
+      } catch (err) {
+        if (status) {
+          status.classList.remove('hidden');
+          status.innerHTML = `⚠️ ${esc(err.message)}`;
+        } else {
+          alert(err.message);
+        }
+      } finally {
+        btnDeleteAll.disabled = false;
+      }
+    });
+  }
 
   const btnImport = document.getElementById('btn-prod-import');
   const importFile = document.getElementById('prod-import-file');
