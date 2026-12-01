@@ -1545,6 +1545,10 @@ html:not(.dark) .modal-overlay { background: rgba(15, 23, 42, 0.45); }
 
 .views {
   background: transparent;
+  /* El body usa texto claro (tema oscuro); la zona central es blanca, por
+     eso fijamos aqui el color heredado para que cualquier texto sin color
+     propio (nombre del chat, telefonos, etc.) no quede casi invisible. */
+  color: #000000;
   --surface: #ffffff;
   --surface-2: #fafafa;
   --border: var(--f-stroke);
@@ -1718,6 +1722,31 @@ html:not(.dark) .views .chat-row.out .bubble,
 .views .chat-row.out .bubble .bubble-meta { color: #2f6e4f !important; }
 .views .chat-row.in .bubble { color: #000000 !important; }
 .views .chat-row.in .bubble .bubble-meta { color: #3a3a3a !important; }
+
+/* Cabecera del chat y textos gris/plomo de la zona central en negro. */
+.views .chat-header,
+.views #chat-header { color: #000000 !important; }
+.views .chat-sub { color: #1c1c1c !important; }
+.views .chat-conn,
+.views .chat-empty { color: #1c1c1c !important; }
+.views .chat-item-name { color: #000000 !important; }
+.views .chat-item-preview,
+.views .chat-item-hora { color: #1c1c1c !important; }
+.views .quick-replies .qr-chip { color: #000000 !important; }
+
+/* Burbuja de documento y boton de descarga: alto contraste al leerlos. */
+.views .bubble-file {
+  color: #000000 !important;
+  background: #ffffff !important;
+  border-color: #d1d1d1 !important;
+}
+.views .bubble-file-go {
+  color: #0c5a2f !important;
+  background: rgba(16, 124, 65, 0.14) !important;
+}
+.views .media-dl { color: #0c5a2f !important; }
+.views .bubble-type { color: #1c1c1c !important; }
+
 .views .wa-bubble { color: #000000 !important; }
 html.dark .views .wa-bubble { background: #ffffff !important; border: 1px solid var(--f-stroke) !important; color: #000000 !important; }
 .views .wa-bubble .wa-bubble-meta { color: #3a3a3a !important; }
