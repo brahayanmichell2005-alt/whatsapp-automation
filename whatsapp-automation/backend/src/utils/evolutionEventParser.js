@@ -105,12 +105,11 @@ function parseMessageUpsert(payload) {
   if (!entry) return null;
 
   const primaryJid = entry.key?.remoteJid;
-  // Mensajes enviados por el propio telefono del dueno (fromMe) se ignoran
-  // por completo: el bot no los registra ni responde. Asi el dueno puede
-  // escribirse a si mismo (o el celular reenvia ecos de salidas) sin que la
-  // IA conteste ni aparezcan chats fantasma en el panel. Los envios que hace
-  // el bot por la API los registra el worker de envio, no este webhook.
-  if (entry.key?.fromMe) return null;
+  // Los mensajes fromMe (enviados desde el telefono del dueno) tambien se
+  // registran: el panel debe mostrar lo que el dueno escribe desde WhatsApp.
+  // El intake los guarda como OUTBOUND y NO dispara respuestas automaticas.
+  // Los envios del bot/panel se deduplican por externalMessageId.
+  const fromMe = Boolean(entry.key?.fromMe);
   const isPhoneJid = (jid) =>
     typeof jid === 'string' && (jid.endsWith('@s.whatsapp.net') || jid.endsWith('@c.us'));
   const isLidJid = (jid) => typeof jid === 'string' && jid.endsWith('@lid');
@@ -118,15 +117,15 @@ function parseMessageUpsert(payload) {
   // real en remoteJidAlt. Cuando existe un telefono alternativo se responde
   // por telefono; cuando no existe, hay que conservar el JID @lid completo
   // para que Evolution API pueda entregar la respuesta.
+  // senderPn es el remitente: en un mensaje fromMe es el propio dueno, por
+  // eso no sirve para identificar al destinatario.
   const phoneJid = [
     entry.key?.remoteJidAlt,
     entry.remoteJidAlt,
-    entry.key?.senderPn,
-    entry.senderPn,
+    ...(fromMe ? [] : [entry.key?.senderPn, entry.senderPn]),
   ].find(isPhoneJid);
   const isLid = isLidJid(primaryJid);
   const resolvedJid = isLid && phoneJid ? phoneJid : primaryJid;
-  const fromMe = Boolean(entry.key?.fromMe);
   const externalMessageId = entry.key?.id || null;
   const message = entry.message || null;
   // "Ver una vez": se anota el tipo, pero jamas se extrae la media.
@@ -139,7 +138,9 @@ function parseMessageUpsert(payload) {
     // Solo se guarda el JID completo cuando no hay telefono alternativo: en
     // ese caso el numero visible es un LID y no sirve para enviar.
     remoteJid: isLid && !phoneJid ? primaryJid : null,
-    pushName: entry.pushName || null,
+    // En un eco fromMe, pushName es el nombre del dueno, no del cliente:
+    // no debe usarse para bautizar al contacto.
+    pushName: fromMe ? null : entry.pushName || null,
     externalMessageId,
     messageType: viewOnce ? 'OTHER' : detectMessageType(message),
     content: viewOnce ? null : extractTextContent(message),

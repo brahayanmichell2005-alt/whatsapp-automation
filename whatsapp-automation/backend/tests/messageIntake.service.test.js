@@ -49,9 +49,45 @@ describe('messageIntake.service - handleInboundMessage', () => {
     expect(customerModel.findOrCreateByPhone).not.toHaveBeenCalled();
   });
 
-  test('ignora mensajes marcados como fromMe', async () => {
-    const result = await handleInboundMessage({ isGroup: false, phone: '123', fromMe: true });
-    expect(result).toEqual({ skipped: true, reason: 'from_me' });
+  test('registra los mensajes fromMe como OUTBOUND y no responde', async () => {
+    const result = await handleInboundMessage({
+      isGroup: false,
+      fromMe: true,
+      phone: '51999000111',
+      externalMessageId: 'OWN-1',
+      messageType: 'TEXT',
+      content: 'Te confirmo la cita de manana',
+    });
+
+    expect(result.skipped).toBe(false);
+    expect(result.direction).toBe('OUTBOUND');
+    expect(messageModel.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        direction: 'OUTBOUND',
+        status: 'SENT',
+        content: 'Te confirmo la cita de manana',
+      })
+    );
+    // Lo que escribe el dueno desde su telefono no dispara respuestas
+    expect(aiService.classifyIntent).not.toHaveBeenCalled();
+    expect(queueModel.enqueue).not.toHaveBeenCalled();
+    expect(customerModel.updateClassification).not.toHaveBeenCalled();
+    expect(prefsModel.ensureForCustomer).not.toHaveBeenCalled();
+  });
+
+  test('ignora ecos fromMe vacios de protocolo', async () => {
+    const result = await handleInboundMessage({
+      isGroup: false,
+      fromMe: true,
+      phone: '51999000111',
+      externalMessageId: 'EMPTY-1',
+      messageType: 'OTHER',
+      content: null,
+      media: null,
+      viewOnce: null,
+    });
+    expect(result).toEqual({ skipped: true, reason: 'empty_outbound_echo' });
+    expect(messageModel.create).not.toHaveBeenCalled();
   });
 
   test('ignora eventos sin telefono', async () => {

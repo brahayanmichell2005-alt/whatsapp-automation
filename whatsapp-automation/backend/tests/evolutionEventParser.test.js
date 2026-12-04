@@ -69,6 +69,45 @@ describe('evolutionEventParser', () => {
     });
   });
 
+  test('parseMessageUpsert registra los fromMe del dueno como OUTBOUND', () => {
+    const result = parser.parseMessageUpsert({
+      data: {
+        key: {
+          remoteJid: '51999000111@s.whatsapp.net',
+          fromMe: true,
+          id: 'OWN1',
+          senderPn: '51900000000@s.whatsapp.net',
+        },
+        pushName: 'Dueno',
+        message: { conversation: 'Te confirmo la cita' },
+      },
+    });
+
+    expect(result).not.toBeNull();
+    expect(result.fromMe).toBe(true);
+    expect(result.phone).toBe('51999000111');
+    // El pushName del dueno no debe bautizar al cliente
+    expect(result.pushName).toBeNull();
+    expect(result.content).toBe('Te confirmo la cita');
+  });
+
+  test('parseMessageUpsert no usa senderPn como destinatario en fromMe', () => {
+    const result = parser.parseMessageUpsert({
+      data: {
+        key: {
+          remoteJid: '50625601605844@lid',
+          fromMe: true,
+          id: 'OWN2',
+          senderPn: '51900000000@s.whatsapp.net',
+        },
+        message: { conversation: 'Hola' },
+      },
+    });
+
+    expect(result.phone).toBe('50625601605844');
+    expect(result.remoteJid).toBe('50625601605844@lid');
+  });
+
   test('parseMessageUpsert marca "ver una vez" sin extraer la media', () => {
     const result = parser.parseMessageUpsert({
       data: {

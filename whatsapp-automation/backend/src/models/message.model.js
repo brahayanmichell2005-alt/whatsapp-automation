@@ -59,11 +59,17 @@ async function create({
     Buffer.isBuffer(mediaData) && mediaData.length > 0 && mediaData.length <= MAX_MEDIA_BYTES
       ? mediaData
       : null;
+  // El eco fromMe del webhook puede llegar ANTES de que el envio del panel o
+  // del worker termine de registrar su propia fila (mismo external_message_id).
+  // ON CONFLICT + relectura hace el registro idempotente: el segundo en
+  // escribir reutiliza la fila existente en vez de romper por la restriccion
+  // unica y devolver un error al operador.
   const { rows } = await pool.query(
     `INSERT INTO messages
       (conversation_id, customer_id, direction, message_type, content, external_message_id, status,
        media_url, media_key, media_mime, media_kind, media_data, media_meta)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+     ON CONFLICT (external_message_id) DO NOTHING
      RETURNING ${READ_COLS}`,
     [
       conversationId,
@@ -81,7 +87,8 @@ async function create({
       mediaMeta || null,
     ]
   );
-  return rows[0];
+  if (rows[0]) return rows[0];
+  return findByExternalId(externalMessageId);
 }
 
 async function updateStatus(id, status) {

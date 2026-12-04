@@ -34,6 +34,10 @@ async function handleInboundMessage(parsedEvent) {
   // "Ver una vez": el parser ya lo detecto y no trae media. Aqui solo se
   // registra el aviso; no se descarga, no se descifra y no se guarda nada.
   const viewOnce = parsedEvent.viewOnce || null;
+  // fromMe = mensaje escrito por el dueno desde su propio WhatsApp. Se
+  // registra como OUTBOUND para que el panel lo muestre, pero nunca dispara
+  // reglas, IA ni respuestas automaticas.
+  const isOutboundEcho = Boolean(fromMe);
 
   if (isGroup) {
     // El sistema esta orientado a atencion 1:1 con clientes; los mensajes
@@ -41,12 +45,14 @@ async function handleInboundMessage(parsedEvent) {
     return { skipped: true, reason: 'group_message' };
   }
 
-  // Los mensajes fromMe (escritos por el propio dueno) se ignoran en el
-  // parser: el webhook nunca los manda aqui. La deduplicacion por
-  // externalMessageId sigue activa por si Evolution API reenvia un evento.
-
   if (!phone) {
     return { skipped: true, reason: 'missing_phone' };
+  }
+
+  // Ecos vacios (protocolos, sincronizaciones internas de WhatsApp): no
+  // aportan nada al historial y no deben crear chats fantasma.
+  if (isOutboundEcho && !content && !parsedEvent.media && !viewOnce && messageType === 'OTHER') {
+    return { skipped: true, reason: 'empty_outbound_echo' };
   }
 
   // Evita registrar dos veces el mismo mensaje si Evolution API reenvia el evento.
@@ -64,7 +70,7 @@ async function handleInboundMessage(parsedEvent) {
     const saved = await evolutionService.findContactName(remoteJid || phone);
     if (saved) customer = (await customerModel.setName(customer.id, saved)) || customer;
   }
-  const prefs = await prefsModel.ensureForCustomer(customer.id);
+  const prefs = isOutboundEcho ? null : await prefsModel.ensureForCustomer(customer.id);
 
   const conversation = await conversationModel.findOrCreateOpenByCustomer(customer.id);
 
@@ -76,7 +82,9 @@ async function handleInboundMessage(parsedEvent) {
   let storedMedia = null;
   if (!viewOnce && parsedEvent.media) {
     storedMedia = await mediaService.decryptMedia(parsedEvent.media);
-    if (['AUDIO', 'IMAGE', 'STICKER'].includes(parsedEvent.media.kind)) {
+    // La IA solo "entiende" archivos entrantes. Lo que el dueno manda desde
+    // su telefono se guarda tal cual para mostrarlo en el panel.
+    if (!isOutboundEcho && ['AUDIO', 'IMAGE', 'STICKER'].includes(parsedEvent.media.kind)) {
       const understood = await understandIncomingMedia(parsedEvent.media, customer, storedMedia ? storedMedia.buffer : null);
       if (understood) {
         content = [content, understood].filter(Boolean).join('\n');
@@ -108,11 +116,13 @@ async function handleInboundMessage(parsedEvent) {
   const message = await messageModel.create({
     conversationId: conversation.id,
     customerId: customer.id,
-    direction: 'INBOUND',
+    direction: isOutboundEcho ? 'OUTBOUND' : 'INBOUND',
     messageType: viewOnce ? 'OTHER' : messageType,
     content: viewOnce ? null : content,
     externalMessageId,
-    status: 'DELIVERED',
+    // El eco fromMe ya salio del telefono: nace como SENT y los ACK de
+    // messages.update lo pasan a DELIVERED/READ.
+    status: isOutboundEcho ? 'SENT' : 'DELIVERED',
     // URL/llave del archivo cifrado (fallback si el CDN sigue vigente) +
     // bytes descifrados guardados en llegada + datos para la UI.
     media: viewOnce ? null : parsedEvent.media || null,
@@ -125,18 +135,25 @@ async function handleInboundMessage(parsedEvent) {
   await customerModel.touchLastMessage(customer.id);
 
   logger.info(
-    { customerId: customer.id, conversationId: conversation.id, messageId: message.id },
-    'Mensaje entrante registrado'
+    {
+      customerId: customer.id,
+      conversationId: conversation.id,
+      messageId: message.id,
+      direction: isOutboundEcho ? 'OUTBOUND' : 'INBOUND',
+    },
+    isOutboundEcho ? 'Mensaje enviado desde el telefono registrado' : 'Mensaje entrante registrado'
   );
 
   await logModel.record({
-    eventType: 'message_received',
+    eventType: isOutboundEcho ? 'message_sent_from_phone' : 'message_received',
     level: 'INFO',
-    message: `Mensaje recibido de ${phone}`,
+    message: isOutboundEcho
+      ? `Mensaje enviado desde el telefono a ${phone}`
+      : `Mensaje recibido de ${phone}`,
     metadata: { customerId: customer.id, conversationId: conversation.id, messageId: message.id },
   });
 
-  if (viewOnce) {
+  if (viewOnce && !isOutboundEcho) {
     await logModel.record({
       eventType: 'view_once_received',
       level: 'INFO',
@@ -148,6 +165,12 @@ async function handleInboundMessage(parsedEvent) {
         subtype: mediaMeta.subtype,
       },
     });
+  }
+
+  // Un mensaje escrito por el dueno desde su telefono ya es la respuesta:
+  // se registra y se termina. No se ejecutan reglas, IA ni envios.
+  if (isOutboundEcho) {
+    return { skipped: false, direction: 'OUTBOUND', customer, conversation, message };
   }
 
   // ---- Seccion 6, pasos 11-13: reglas / IA y creacion de la respuesta ----
