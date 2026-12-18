@@ -15,6 +15,7 @@ const queueModel = require('../models/messageQueue.model');
 const rulesService = require('./rules.service');
 const aiService = require('./ai.service');
 const botFlowService = require('./botFlow.service');
+const funnelStageService = require('./funnelStage.service');
 const stateModel = require('../models/botState.model');
 const botRuleModel = require('../models/botRule.model');
 const productModel = require('../models/product.model');
@@ -274,6 +275,13 @@ async function sendImmediateReply({ customer, conversation, reply, eventType, lo
 // automatica, respetando el opt-out del cliente (Seccion 15-16, 23-24).
 // El envio real de lo encolado ocurre en el worker de la Entrega 6.
 async function processAutomatedReply({ customer, conversation, content, prefs = null, preface = null, viewOnce = null }) {
+  // La etapa del embudo avanza con lo que escribe el cliente. Se hace antes
+  // de los filtros de atencion humana / IA en pausa / modo manual para que la
+  // etapa refleje el avance comercial aunque el bot no llegue a responder.
+  if (!viewOnce && content) {
+    await funnelStageService.advanceFromMessage(customer, content);
+  }
+
   // Atencion humana (Seccion 8 modos): si el operador tomo el control de esta
   // conversacion, la IA no responde automaticamente (evita que el bot y el
   // operador manden respuestas contradictorias).

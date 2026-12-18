@@ -91,6 +91,22 @@ async function touchLastMessage(id) {
   await pool.query('UPDATE customers SET last_message_at = NOW() WHERE id = $1', [id]);
 }
 
+// Avance automatico del embudo: solo aplica si la etapa destino es mayor que
+// la actual. Asi una etapa puesta a mano (o CERRADO) nunca retrocede.
+async function advanceFunnelStage(id, stage) {
+  const order = { NUEVO: 1, NEGOCIANDO: 2, CERRADO: 3 };
+  if (!order[stage]) return null;
+  const { rows } = await pool.query(
+    `UPDATE customers
+        SET funnel_stage = $2
+      WHERE id = $1
+        AND CASE funnel_stage WHEN 'NUEVO' THEN 1 WHEN 'NEGOCIANDO' THEN 2 WHEN 'CERRADO' THEN 3 ELSE 0 END < $3
+      RETURNING *`,
+    [id, stage, order[stage]]
+  );
+  return rows[0] || null;
+}
+
 // ---------------------------------------------------------------------
 // Memoria de largo plazo por cliente (columna ai_profile). La IA resume
 // la conversacion cada N mensajes y guarda aqui lo importante (que busca,
@@ -215,6 +231,7 @@ module.exports = {
   setName,
   updateClassification,
   touchLastMessage,
+  advanceFunnelStage,
   list,
   search,
   listByIds,
