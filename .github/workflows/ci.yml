@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'whatsapp-automation/**'
+      - '.github/workflows/ci.yml'
+  pull_request:
+    paths:
+      - 'whatsapp-automation/**'
+      - '.github/workflows/ci.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks-and-tests:
+    name: Checks + Jest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: whatsapp-automation
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Node.js 22 (coincide con package.json engines)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: whatsapp-automation/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Static and SQL checks (no database)
+        run: npm run check
+
+      - name: Jest tests
+        run: npm test

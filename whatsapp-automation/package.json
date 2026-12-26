@@ -12,7 +12,8 @@
     "test": "jest",
     "check": "node --test \"backend/checks/*.check.js\"",
     "smoke": "node backend/scripts/smoke-test.js",
-    "simulate:webhook": "node backend/scripts/simulate-webhook.js"
+    "simulate:webhook": "node backend/scripts/simulate-webhook.js",
+    "reset:admin": "node backend/scripts/reset-admin.js"
   },
   "dependencies": {
     "axios": "^1.7.2",

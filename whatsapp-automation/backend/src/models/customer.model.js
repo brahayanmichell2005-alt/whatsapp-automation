@@ -141,12 +141,67 @@ async function getAiProfile(id) {
   return (rows[0] && rows[0].ai_profile) || null;
 }
 
-async function list({ limit = 50, offset = 0 } = {}) {
+function escapeLike(value) {
+  return String(value).replace(/[\\%_]/g, '\\$&');
+}
+
+// WHERE parametrizado compartido por list() y count(): busqueda por nombre,
+// telefono o correo (ILIKE sin comodines accidentales) y filtros exactos de
+// estado e interes. Si la busqueda tiene digitos, tambien busca en el telefono
+// aunque el usuario escriba separadores (+, espacios, guiones).
+function buildCustomerFilter({ search = '', status = '', interestType = '' } = {}) {
+  const conditions = [];
+  const params = [];
+
+  if (status) {
+    params.push(status);
+    conditions.push(`status = $${params.length}`);
+  }
+  if (interestType) {
+    params.push(interestType);
+    conditions.push(`interest_type = $${params.length}`);
+  }
+
+  const term = String(search || '').trim().slice(0, 120);
+  if (term) {
+    params.push(`%${escapeLike(term)}%`);
+    const idx = params.length;
+    conditions.push(
+      `(name ILIKE $${idx} ESCAPE '\\' OR phone ILIKE $${idx} ESCAPE '\\' OR COALESCE(email, '') ILIKE $${idx} ESCAPE '\\')`
+    );
+    const digits = term.replace(/\D/g, '');
+    if (digits.length >= 3 && digits !== term) {
+      params.push(`%${digits}%`);
+      conditions.push(`phone ILIKE $${params.length} ESCAPE '\\'`);
+    }
+  }
+
+  return {
+    where: conditions.length ? `WHERE ${conditions.join(' AND ')}` : '',
+    params,
+  };
+}
+
+async function list({ limit = 50, offset = 0, search = '', status = '', interestType = '' } = {}) {
+  const { where, params } = buildCustomerFilter({ search, status, interestType });
+  const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 200);
+  const safeOffset = Math.max(parseInt(offset, 10) || 0, 0);
   const { rows } = await pool.query(
-    'SELECT * FROM customers ORDER BY updated_at DESC, id DESC LIMIT $1 OFFSET $2',
-    [limit, offset]
+    `SELECT * FROM customers ${where}
+      ORDER BY updated_at DESC, id DESC
+      LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+    [...params, safeLimit, safeOffset]
   );
   return rows;
+}
+
+async function count({ search = '', status = '', interestType = '' } = {}) {
+  const { where, params } = buildCustomerFilter({ search, status, interestType });
+  const { rows } = await pool.query(
+    `SELECT COUNT(*)::int AS total FROM customers ${where}`,
+    params
+  );
+  return rows[0] ? Number(rows[0].total) || 0 : 0;
 }
 
 // Busqueda liviana para el asistente (chat del panel): nombre o telefono.
@@ -233,6 +288,7 @@ module.exports = {
   touchLastMessage,
   advanceFunnelStage,
   list,
+  count,
   search,
   listByIds,
   update,

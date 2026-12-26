@@ -18,7 +18,9 @@ function errorHandler(err, req, res, next) {
 }
 
 function notFoundHandler(req, res) {
-  res.status(404).json({ error: `Ruta no encontrada: ${req.method} ${req.originalUrl}` });
+  // req.path no incluye la query string: evita devolver al cliente (y a
+  // cualquier log de la respuesta) un ?token= que venia en la URL.
+  res.status(404).json({ error: `Ruta no encontrada: ${req.method} ${req.path}` });
 }
 
 module.exports = { errorHandler, notFoundHandler };

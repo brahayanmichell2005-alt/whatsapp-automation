@@ -7,8 +7,7 @@
   "optional_host_permissions": [
     "http://localhost/*",
     "http://127.0.0.1/*",
-    "https://whatsapp-automation-peach.vercel.app/*",
-    "https://*/*"
+    "https://whatsapp-automation-peach.vercel.app/*"
   ],
   "host_permissions": ["https://web.whatsapp.com/*"],
   "action": {

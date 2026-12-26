@@ -7,13 +7,21 @@ const rateCounterModel = require('../models/rateCounter.model');
 const settingsModel = require('../models/systemSetting.model');
 const env = require('../config/env');
 
-async function incrementWithLimit(key, limit, ttlSeconds) {
+// Reserva un cupo en un contador. Si el incremento supera el limite se
+// deshace en el acto para que un intento rechazado no gaste cupo.
+async function reserveWithLimit(key, limit, ttlSeconds) {
   const current = await rateCounterModel.increment(key, ttlSeconds);
-  return { count: current, allowed: limit <= 0 || current <= limit };
+  if (limit > 0 && current > limit) {
+    await rateCounterModel.decrement(key);
+    return false;
+  }
+  return true;
 }
 
 // Comprueba (y consume) el cupo de envio por minuto/hora/dia. Devuelve
 // { allowed, reason } — si allowed=false, el worker debe esperar/reintentar.
+// Si un limite posterior rechaza, se devuelven los cupos ya reservados en los
+// limites anteriores: un intento rechazado nunca consume cupo parcial.
 // Las claves usan la fecha/hora local de TIMEZONE (con separadores) para que
 // ventanas distintas nunca compartan clave.
 // Claves de ventana en la zona horaria configurada (TIMEZONE), para que el
@@ -48,18 +56,25 @@ function zonedWindowParts(date = new Date()) {
 
 async function checkSendLimits() {
   const window = zonedWindowParts();
-  const minuteKey = `rl:minute:${window.minute}`;
-  const hourKey = `rl:hour:${window.hour}`;
-  const dayKey = `rl:day:${window.day}`;
+  const checks = [
+    { key: `rl:minute:${window.minute}`, limit: env.MAX_MESSAGES_PER_MINUTE, ttl: 120, reason: 'MAX_MESSAGES_PER_MINUTE' },
+    { key: `rl:hour:${window.hour}`, limit: env.MAX_MESSAGES_PER_HOUR, ttl: 7200, reason: 'MAX_MESSAGES_PER_HOUR' },
+    { key: `rl:day:${window.day}`, limit: env.MAX_MESSAGES_PER_DAY, ttl: 172800, reason: 'MAX_MESSAGES_PER_DAY' },
+  ];
 
-  const minute = await incrementWithLimit(minuteKey, env.MAX_MESSAGES_PER_MINUTE, 120);
-  if (!minute.allowed) return { allowed: false, reason: 'MAX_MESSAGES_PER_MINUTE' };
-
-  const hour = await incrementWithLimit(hourKey, env.MAX_MESSAGES_PER_HOUR, 7200);
-  if (!hour.allowed) return { allowed: false, reason: 'MAX_MESSAGES_PER_HOUR' };
-
-  const day = await incrementWithLimit(dayKey, env.MAX_MESSAGES_PER_DAY, 172800);
-  if (!day.allowed) return { allowed: false, reason: 'MAX_MESSAGES_PER_DAY' };
+  const reserved = [];
+  for (const check of checks) {
+    // eslint-disable-next-line no-await-in-loop
+    const ok = await reserveWithLimit(check.key, check.limit, check.ttl);
+    if (!ok) {
+      for (const key of reserved) {
+        // eslint-disable-next-line no-await-in-loop
+        await rateCounterModel.decrement(key);
+      }
+      return { allowed: false, reason: check.reason };
+    }
+    reserved.push(check.key);
+  }
 
   return { allowed: true };
 }

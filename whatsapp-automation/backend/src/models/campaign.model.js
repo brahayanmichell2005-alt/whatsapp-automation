@@ -3,6 +3,76 @@
 // campaign_id). El progreso se calcula contando la cola, no se inventa nada.
 const { pool } = require('../config/database');
 
+const AUDIENCE_MODES = ['ALL', 'FILTER', 'LIST'];
+const CUSTOMER_STATUSES = ['ACTIVE', 'BLOCKED', 'ARCHIVED'];
+const INTEREST_TYPES = ['PRODUCTO', 'SERVICIO', 'INDECISO'];
+
+// Normaliza la audiencia de una campana (funcion pura, sin base de datos):
+//  - ALL: todos los clientes ACTIVE.
+//  - FILTER: estados e intereses validos (si no hay estados, ACTIVE).
+//  - LIST: ids enteros positivos, sin repetir y ordenados.
+function normalizeAudience(audience = {}) {
+  const raw = audience && typeof audience === 'object' ? audience : {};
+  const mode = AUDIENCE_MODES.includes(raw.mode) ? raw.mode : 'ALL';
+
+  if (mode === 'LIST') {
+    const ids = Array.from(
+      new Set(
+        (Array.isArray(raw.customerIds) ? raw.customerIds : [])
+          .map(Number)
+          .filter((n) => Number.isInteger(n) && n > 0)
+      )
+    ).sort((a, b) => a - b);
+    return { mode: 'LIST', customerIds: ids };
+  }
+
+  if (mode === 'ALL') {
+    return { mode: 'ALL', statuses: ['ACTIVE'], interestTypes: [] };
+  }
+
+  const statuses = Array.from(
+    new Set(
+      (Array.isArray(raw.statuses) ? raw.statuses : [])
+        .map((s) => String(s || '').trim().toUpperCase())
+        .filter((s) => CUSTOMER_STATUSES.includes(s))
+    )
+  );
+  const interestTypes = Array.from(
+    new Set(
+      (Array.isArray(raw.interestTypes) ? raw.interestTypes : [])
+        .map((s) => String(s || '').trim().toUpperCase())
+        .filter((s) => INTEREST_TYPES.includes(s))
+    )
+  );
+
+  return {
+    mode: 'FILTER',
+    statuses: statuses.length ? statuses : ['ACTIVE'],
+    interestTypes,
+  };
+}
+
+// WHERE parametrizado de la audiencia. Siempre excluye a los clientes que
+// pidieron no recibir mensajes (communication_preferences.opted_out = true).
+function audienceFilter(normalized) {
+  const params = [];
+  const conditions = ['COALESCE(cp.opted_out, FALSE) = FALSE'];
+
+  if (normalized.mode === 'LIST') {
+    params.push(normalized.customerIds);
+    conditions.push(`c.id = ANY($${params.length}::int[])`);
+  } else {
+    params.push(normalized.statuses);
+    conditions.push(`c.status = ANY($${params.length}::text[])`);
+    if (normalized.interestTypes.length) {
+      params.push(normalized.interestTypes);
+      conditions.push(`c.interest_type = ANY($${params.length}::text[])`);
+    }
+  }
+
+  return { where: conditions.join(' AND '), params };
+}
+
 function normalize(row) {
   return {
     id: row.id,
@@ -84,6 +154,96 @@ async function enqueueForCampaign({ customerId, phone, message, campaignId }) {
   return rows[0];
 }
 
+// Conteo exacto de la audiencia (mismos filtros que resolveAudience) para
+// avisar en el panel antes de lanzar la campana y para validar el tope.
+async function countAudience(audience) {
+  const normalized = normalizeAudience(audience);
+  const { where, params } = audienceFilter(normalized);
+  const { rows } = await pool.query(
+    `SELECT COUNT(*)::int AS total
+       FROM customers c
+       LEFT JOIN communication_preferences cp ON cp.customer_id = c.id
+      WHERE ${where}`,
+    params
+  );
+  return rows[0] ? Number(rows[0].total) || 0 : 0;
+}
+
+// Resuelve hasta `limit` destinatarios reales. El tope se aplica en SQL para
+// no traer filas de mas cuando la audiencia es grande.
+async function resolveAudience(audience, limit = 500) {
+  const normalized = normalizeAudience(audience);
+  const { where, params } = audienceFilter(normalized);
+  const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 500, 1), 1000);
+  const { rows } = await pool.query(
+    `SELECT c.*
+       FROM customers c
+       LEFT JOIN communication_preferences cp ON cp.customer_id = c.id
+      WHERE ${where}
+      ORDER BY c.id ASC
+      LIMIT $${params.length + 1}`,
+    [...params, safeLimit]
+  );
+  return rows;
+}
+
+// Encola la campana completa en una sola sentencia (UNNEST). La clave de
+// idempotencia `campaign:{id}:customer:{customerId}` + ON CONFLICT DO NOTHING
+// evita duplicados si se reintenta la misma campana.
+async function enqueueMany(campaignId, items) {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return 0;
+
+  const customerIds = list.map((i) => Number(i.customerId));
+  const phones = list.map((i) => String(i.phone || ''));
+  const messages = list.map((i) => String(i.message || ''));
+  const keys = customerIds.map((id) => `campaign:${campaignId}:customer:${id}`);
+
+  const { rowCount } = await pool.query(
+    `INSERT INTO message_queue (customer_id, phone, message, status, campaign_id, idempotency_key)
+     SELECT t.customer_id, t.phone, t.message, 'PENDING', $1, t.idempotency_key
+       FROM UNNEST($2::int[], $3::text[], $4::text[], $5::text[])
+         AS t(customer_id, phone, message, idempotency_key)
+     ON CONFLICT DO NOTHING`,
+    [campaignId, customerIds, phones, messages, keys]
+  );
+  return rowCount || 0;
+}
+
+// Progreso de varias campanas en una sola consulta (evita N+1 en el listado).
+// Devuelve { [campaignId]: { total, PENDING, PROCESSING, SENT, FAILED, PAUSED, ... } }.
+async function progressFor(ids) {
+  const clean = Array.from(
+    new Set((Array.isArray(ids) ? ids : []).map(Number).filter((n) => Number.isInteger(n) && n > 0))
+  );
+  const map = {};
+  const empty = () => ({ PENDING: 0, PROCESSING: 0, SENT: 0, FAILED: 0, PAUSED: 0 });
+  clean.forEach((id) => {
+    map[id] = empty();
+  });
+  if (!clean.length) return map;
+
+  const { rows } = await pool.query(
+    `SELECT campaign_id, status, COUNT(*)::int AS n
+       FROM message_queue
+      WHERE campaign_id = ANY($1::int[])
+      GROUP BY campaign_id, status`,
+    [clean]
+  );
+  rows.forEach((r) => {
+    const id = Number(r.campaign_id);
+    if (!map[id]) map[id] = empty();
+    map[id][r.status] = Number(r.n) || 0;
+  });
+  Object.keys(map).forEach((id) => {
+    const p = map[id];
+    p.total = Object.keys(p)
+      .filter((k) => k !== 'total')
+      .reduce((sum, k) => sum + (Number(p[k]) || 0), 0);
+  });
+  return map;
+}
+
 async function remove(id) {
   // Cancela pendientes de la campana para no enviar despues de borrarla.
   await pool.query(
@@ -99,4 +259,19 @@ async function countAll() {
   return rows[0].n;
 }
 
-module.exports = { list, getById, progress, create, refreshProgress, enqueueForCampaign, remove, countAll, normalize };
+module.exports = {
+  list,
+  getById,
+  progress,
+  progressFor,
+  create,
+  refreshProgress,
+  enqueueForCampaign,
+  enqueueMany,
+  countAudience,
+  resolveAudience,
+  normalizeAudience,
+  remove,
+  countAll,
+  normalize,
+};

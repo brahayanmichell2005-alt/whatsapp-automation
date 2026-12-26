@@ -3,7 +3,6 @@
 // message_queue. El envio lo hace el worker de siempre (con limites y
 // anti-ban). Progreso = conteo real de la cola.
 const campaignModel = require('../models/campaign.model');
-const customerModel = require('../models/customer.model');
 const logModel = require('../models/automationLog.model');
 const logger = require('../utils/logger');
 
@@ -12,40 +11,40 @@ const MAX_RECIPIENTS = 500; // proteccion anti-ban: tope por campana
 async function list(req, res, next) {
   try {
     const campaigns = await campaignModel.list();
-    // Progreso en vivo por campana (lee la cola de salida real)
-    const withProgress = await Promise.all(
-      campaigns.map(async (c) => {
-        const p = await campaignModel.progress(c.id);
-        const sent = p.SENT || 0;
-        const failed = p.FAILED || 0;
-        const status = p.total > 0 && sent + failed >= p.total ? 'COMPLETED' : (p.total > 0 ? 'SENDING' : c.status);
-        return { ...c, sent, failed, pending: (p.PENDING || 0) + (p.PROCESSING || 0), status };
-      })
-    );
+    // Progreso en vivo de todas las campanas en una sola consulta (sin N+1).
+    const progressMap = await campaignModel.progressFor(campaigns.map((c) => c.id));
+    const withProgress = campaigns.map((c) => {
+      const p = progressMap[c.id] || { total: 0, SENT: 0, FAILED: 0, PENDING: 0, PROCESSING: 0 };
+      const sent = p.SENT || 0;
+      const failed = p.FAILED || 0;
+      const status = p.total > 0 && sent + failed >= p.total ? 'COMPLETED' : (p.total > 0 ? 'SENDING' : c.status);
+      return { ...c, sent, failed, pending: (p.PENDING || 0) + (p.PROCESSING || 0), status };
+    });
     res.json(withProgress);
   } catch (err) {
     next(err);
   }
 }
 
-// Audiencia: { mode: 'ALL' | 'FILTER' | 'LIST', statuses: [], interestTypes: [], customerIds: [] }
-async function resolveAudience(audience = {}) {
-  const mode = ['ALL', 'FILTER', 'LIST'].includes(audience.mode) ? audience.mode : 'ALL';
-  if (mode === 'LIST') {
-    const ids = (audience.customerIds || []).map(Number).filter(Number.isFinite);
-    return customerModel.listByIds(ids);
+// Sustituye {{nombre}} / {{telefono}} con una funcion de reemplazo para que un
+// nombre que contenga "$" no se interprete como patron especial de String.replace.
+function personalMessage(template, customer) {
+  return String(template)
+    .replace(/\{\{\s*nombre\s*\}\}/gi, () => customer.name || '')
+    .replace(/\{\{\s*telefono\s*\}\}/gi, () => customer.phone || '');
+}
+
+// Conteo exacto de la audiencia (para mostrar en el panel y validar el tope
+// antes de crear la campana). No encola nada.
+async function audienceCount(req, res, next) {
+  try {
+    const data = req.body || {};
+    const audience = data.audience !== undefined ? data.audience : data;
+    const total = await campaignModel.countAudience(audience);
+    res.json({ total, maxRecipients: MAX_RECIPIENTS, exceedsLimit: total > MAX_RECIPIENTS });
+  } catch (err) {
+    next(err);
   }
-  // ALL y FILTER leen clientes activos (no bloqueados/archivados)
-  const statuses = Array.isArray(audience.statuses) && audience.statuses.length
-    ? audience.statuses : ['ACTIVE'];
-  const interestTypes = Array.isArray(audience.interestTypes) && audience.interestTypes.length
-    ? audience.interestTypes : null;
-  const all = await customerModel.list({ limit: 1000 });
-  return all.filter((c) => {
-    if (!statuses.includes(c.status)) return false;
-    if (interestTypes && !interestTypes.includes(c.interest_type)) return false;
-    return true;
-  });
 }
 
 async function create(req, res, next) {
@@ -57,7 +56,17 @@ async function create(req, res, next) {
     if (!message) return res.status(400).json({ error: 'El mensaje de la campana es obligatorio' });
     if (message.length > 4096) return res.status(400).json({ error: 'El mensaje supera los 4096 caracteres' });
 
-    const recipients = await resolveAudience(data.audience);
+    // Audiencia: { mode: 'ALL' | 'FILTER' | 'LIST', statuses, interestTypes, customerIds }
+    const audience = campaignModel.normalizeAudience(data.audience);
+    const totalAudience = await campaignModel.countAudience(audience);
+    if (!totalAudience) {
+      return res.status(400).json({ error: 'La audiencia seleccionada no tiene clientes. Agrega contactos o cambia el filtro.' });
+    }
+    if (totalAudience > MAX_RECIPIENTS) {
+      return res.status(400).json({ error: `Maximo ${MAX_RECIPIENTS} destinatarios por campana (seleccionaste ${totalAudience})` });
+    }
+
+    const recipients = await campaignModel.resolveAudience(audience, MAX_RECIPIENTS);
     if (!recipients.length) {
       return res.status(400).json({ error: 'La audiencia seleccionada no tiene clientes. Agrega contactos o cambia el filtro.' });
     }
@@ -68,27 +77,30 @@ async function create(req, res, next) {
     const campaign = await campaignModel.create({
       name,
       message,
-      audience: data.audience || { mode: 'ALL' },
+      audience,
       total: recipients.length,
     });
 
-    // Encola uno por uno (personalizable a futuro con {{nombre}})
+    const items = recipients.map((c) => ({
+      customerId: c.id,
+      phone: c.phone,
+      message: personalMessage(message, c),
+    }));
+
     let enqueued = 0;
-    for (const c of recipients) {
+    try {
+      enqueued = await campaignModel.enqueueMany(campaign.id, items);
+    } catch (err) {
+      // Si el encolado falla no se deja una campana vacia en el historial.
       try {
-        const personal = message
-          .replace(/\{\{\s*nombre\s*\}\}/gi, c.name || '')
-          .replace(/\{\{\s*telefono\s*\}\}/gi, c.phone || '');
-        await campaignModel.enqueueForCampaign({
-          customerId: c.id,
-          phone: c.phone,
-          message: personal,
-          campaignId: campaign.id,
-        });
-        enqueued += 1;
-      } catch (err) {
-        logger.error({ err: err.message }, `Fallo encolando campana para ${c.phone}`);
+        await campaignModel.remove(campaign.id);
+      } catch (cleanupErr) {
+        logger.error(
+          { err: cleanupErr && cleanupErr.message },
+          'No se pudo limpiar la campana tras fallo de encolado'
+        );
       }
+      throw err;
     }
 
     await logModel.record({
@@ -131,4 +143,4 @@ async function remove(req, res, next) {
   }
 }
 
-module.exports = { list, create, getById, remove };
+module.exports = { list, create, getById, remove, audienceCount };

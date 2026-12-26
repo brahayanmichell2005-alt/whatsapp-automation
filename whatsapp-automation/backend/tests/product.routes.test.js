@@ -86,6 +86,107 @@ describe('GET /api/products/count', () => {
   });
 });
 
+describe('POST /api/products/import (importacion por lotes)', () => {
+  test('crea y actualiza productos en un mismo lote con los campos saneados', async () => {
+    productModel.update.mockResolvedValue({ id: 5, name: 'Editado' });
+    productModel.create.mockResolvedValue({ id: 10, name: 'Nuevo' });
+
+    const res = await request(app)
+      .post('/api/products/import')
+      .send({
+        items: [
+          { id: 5, name: ' Editado ', price: '10', line: 2 },
+          { name: ' Nuevo ', code: 'C1', line: 3, active: true },
+        ],
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ created: 1, updated: 1, skipped: 0, errors: [] });
+    expect(productModel.update).toHaveBeenCalledWith(
+      5,
+      expect.objectContaining({ name: 'Editado', price: '10' })
+    );
+    expect(productModel.create).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'Nuevo', code: 'C1', active: true })
+    );
+  });
+
+  test('reporta errores por fila sin abortar el resto del lote', async () => {
+    productModel.update.mockResolvedValue(null);
+    productModel.create.mockResolvedValue({ id: 11, name: 'Valido' });
+
+    const res = await request(app)
+      .post('/api/products/import')
+      .send({
+        items: [
+          { id: 999, name: 'No existe', line: 2 },
+          { name: 'Sin codigo', image_url: 'javascript:alert(1)', line: 3 },
+          { name: '', line: 4 },
+          'no-es-objeto',
+          { id: 'abc', name: 'Mal id', line: 5 },
+          { name: 'Valido', line: 6 },
+        ],
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body.created).toBe(1);
+    expect(res.body.updated).toBe(0);
+    expect(res.body.errors).toEqual([
+      { index: 0, line: 2, id: 999, error: 'Producto no encontrado' },
+      {
+        index: 1,
+        line: 3,
+        error: 'La imagen debe ser un archivo de imagen o un enlace valido',
+      },
+      { index: 2, line: 4, error: 'El nombre del producto es obligatorio' },
+      { index: 3, line: null, error: 'Producto invalido' },
+      { index: 4, line: 5, id: 'abc', error: 'Id de producto invalido' },
+    ]);
+    expect(productModel.update).toHaveBeenCalledTimes(1);
+    expect(productModel.create).toHaveBeenCalledTimes(1);
+  });
+
+  test('rechaza lotes vacios, no-array o de mas de 100 productos', async () => {
+    let res = await request(app).post('/api/products/import').send({});
+    expect(res.status).toBe(400);
+    res = await request(app).post('/api/products/import').send({ items: [] });
+    expect(res.status).toBe(400);
+    res = await request(app).post('/api/products/import').send({ items: 'x' });
+    expect(res.status).toBe(400);
+
+    const items = Array.from({ length: 101 }, (_, i) => ({ name: `P${i}` }));
+    res = await request(app).post('/api/products/import').send({ items });
+    expect(res.status).toBe(400);
+    expect(productModel.create).not.toHaveBeenCalled();
+  });
+
+  test('omite actualizaciones sin campos y oculta el detalle de errores de la base', async () => {
+    productModel.update.mockResolvedValueOnce({ id: 7 });
+    productModel.create.mockRejectedValueOnce(
+      new Error('duplicate key value violates unique constraint')
+    );
+
+    const res = await request(app)
+      .post('/api/products/import')
+      .send({
+        items: [
+          { id: 3, line: 1 },
+          { id: 7, name: 'Con cambios', line: 2 },
+          { name: 'Falla DB', line: 3 },
+        ],
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      created: 0,
+      updated: 1,
+      skipped: 1,
+      errors: [{ index: 2, line: 3, error: 'No se pudo guardar el producto' }],
+    });
+    expect(JSON.stringify(res.body)).not.toContain('duplicate key');
+  });
+});
+
 describe('DELETE /api/products (borrado masivo)', () => {
   test('el administrador puede vaciar el catalogo', async () => {
     productModel.removeAll.mockResolvedValue(250);

@@ -730,6 +730,7 @@ select option { background: var(--surface); color: var(--text); }
 .cp-list-item input { accent-color: var(--emerald-dark); width: 15px; height: 15px; }
 .cp-list-item .ph { font-family: var(--mono); font-size: 0.7rem; color: var(--muted); }
 .cp-list-sum { font-size: 0.68rem; color: var(--muted); margin-top: 8px; font-weight: 600; }
+.cp-list .cp-more { margin-top: 8px; width: 100%; }
 .cp-aud-sum {
   margin-top: 14px;
   font-size: 0.76rem;
@@ -739,6 +740,11 @@ select option { background: var(--surface); color: var(--text); }
   border: 1px solid rgba(16, 185, 129, 0.25);
   border-radius: 10px;
   padding: 10px 14px;
+}
+.cp-aud-sum.warn {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: rgba(245, 158, 11, 0.35);
 }
 .cp-send-row { display: flex; flex-direction: column; align-items: center; gap: 14px; margin-top: 18px; }
 

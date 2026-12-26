@@ -76,6 +76,7 @@ const CASES = {
     touchLastMessage: [[1]],
     advanceFunnelStage: [[1, 'NEGOCIANDO'], [1, 'CERRADO']],
     list: [[{ limit: 10, offset: 0 }], [undefined]],
+    count: [[{}], [{ search: 'Ana', status: 'ACTIVE', interestType: 'PRODUCTO' }], [{ search: 'Ana 519 999', status: 'BLOCKED' }]],
     search: [['Ana'], ['51999000111', 5]],
     listByIds: [[[1, 2]]],
     update: [[1, { name: 'Ana', status: 'BLOCKED', interest_type: 'SERVICIO', evil: 'x' }], [1, {}]],
@@ -164,11 +165,51 @@ const CASES = {
     acquire: [['rl:concurrent_sends', 60]],
     acquireLimited: [['rl:concurrent_sends', 2, 60]],
     release: [['rl:concurrent_sends']],
+    decrement: [['rl:minute:2026-09-19T15:00']],
     purgeExpired: [[]],
   },
   'models/workerLock.model.js': {
     acquire: [['message_worker_tick', 60]],
     release: [['message_worker_tick']],
+  },
+  'models/campaign.model.js': {
+    list: [[50], []],
+    getById: [[1]],
+    progress: [[1]],
+    progressFor: [[[1, 2]]],
+    create: [[{ name: 'Promo', message: 'Hola', audience: { mode: 'ALL' }, total: 2 }]],
+    refreshProgress: [[1]],
+    enqueueForCampaign: [[{ customerId: 1, phone: '519', message: 'hola', campaignId: 5 }]],
+    enqueueMany: [[5, [{ customerId: 1, phone: '519', message: 'hola' }]]],
+    countAudience: [
+      [{ mode: 'ALL' }],
+      [{ mode: 'FILTER', statuses: ['ACTIVE'], interestTypes: ['PRODUCTO'] }],
+      [{ mode: 'LIST', customerIds: [1, 2] }],
+    ],
+    resolveAudience: [
+      [{ mode: 'ALL' }],
+      [{ mode: 'FILTER', statuses: ['ACTIVE', 'BLOCKED'], interestTypes: ['SERVICIO'] }, 500],
+      [{ mode: 'LIST', customerIds: [1, 2] }],
+      [{ mode: 'LIST', customerIds: [] }],
+    ],
+    remove: [[1]],
+    countAll: [[]],
+  },
+  'models/product.model.js': {
+    ensureReady: [[]],
+    search: [['arroz'], ['a']],
+    list: [[]],
+    listPaginated: [
+      [{ limit: 10, offset: 0, search: '' }],
+      [{ limit: 5, offset: 5, search: 'cable' }],
+      [{}],
+    ],
+    countAll: [[]],
+    getById: [[1]],
+    create: [[{ name: 'Arroz', price: '5' }]],
+    update: [[1, { name: 'Arroz', price: '6' }], [1, {}], [1, { evil: 1 }]],
+    remove: [[1]],
+    removeAll: [[]],
   },
 };
 
@@ -194,7 +235,11 @@ describe('SQL de los modelos (PostgreSQL)', () => {
   test('todas las funciones exportadas por los modelos estan cubiertas', () => {
     // isUsableName es una funcion pura (no ejecuta SQL), por eso no tiene
     // sentido dentro de CASES: se prueba aparte mas abajo.
-    const PURE = new Set(['models/customer.model.js:isUsableName']);
+    const PURE = new Set([
+      'models/customer.model.js:isUsableName',
+      'models/campaign.model.js:normalize',
+      'models/campaign.model.js:normalizeAudience',
+    ]);
     for (const [file, fns] of Object.entries(CASES)) {
       const exported = Object.keys(load(file))
         .filter((fn) => !PURE.has(`${file}:${fn}`))
@@ -296,11 +341,143 @@ describe('Comportamiento de los modelos', () => {
     assert.deepEqual(fakePg.calls[0].params, [null, null, 1]);
   });
 
+  test('queue.markProcessing solo reclama filas PENDING y devuelve si gano la carrera', async () => {
+    const q = load('models/messageQueue.model.js');
+    fakePg.handler = async () => ({ rows: [{ id: 7 }], rowCount: 1 });
+    assert.equal(await q.markProcessing(7), true);
+    assert.match(fakePg.calls[0].text, /WHERE id = \$1 AND status = 'PENDING'/);
+    assert.match(fakePg.calls[0].text, /RETURNING id/);
+    assert.deepEqual(fakePg.calls[0].params, [7]);
+
+    fakePg.reset();
+    setEnv({ DATABASE_URL: SUPABASE_URL, NODE_ENV: 'test' });
+    fakePg.handler = async () => ({ rows: [], rowCount: 0 });
+    assert.equal(await load('models/messageQueue.model.js').markProcessing(7), false);
+  });
+
   test('updateStatus CLOSED agrega closed_at y asigna agente si se indica', async () => {
     await load('models/conversation.model.js').updateStatus(9, 'CLOSED', { assignedTo: 3 });
     const { text, params } = fakePg.calls[0];
     assert.match(text, /status = \$1, assigned_to = \$2, closed_at = NOW\(\) WHERE id = \$3/);
     assert.deepEqual(params, ['CLOSED', 3, 9]);
+  });
+
+  test('customer.list filtra y pagina en SQL escapando comodines de LIKE', async () => {
+    fakePg.handler = async () => ({ rows: [], rowCount: 0 });
+    await load('models/customer.model.js').list({
+      limit: 50,
+      offset: 100,
+      search: 'Ana 519%',
+      status: 'ACTIVE',
+      interestType: 'PRODUCTO',
+    });
+    const { text, params } = fakePg.calls[0];
+    assert.match(text, /status = \$1/);
+    assert.match(text, /interest_type = \$2/);
+    assert.match(text, /name ILIKE \$3 ESCAPE/);
+    assert.match(text, /phone ILIKE \$4 ESCAPE/);
+    assert.match(text, /LIMIT \$5 OFFSET \$6/);
+    assert.deepEqual(params, ['ACTIVE', 'PRODUCTO', '%Ana 519\\%%', '%519%', 50, 100]);
+  });
+
+  test('customer.count usa los mismos filtros que list', async () => {
+    fakePg.handler = async () => ({ rows: [{ total: 7 }], rowCount: 1 });
+    const total = await load('models/customer.model.js').count({ status: 'ACTIVE', search: 'Ana' });
+    assert.equal(total, 7);
+    const { text, params } = fakePg.calls[0];
+    assert.match(text, /COUNT\(\*\)::int AS total FROM customers WHERE status = \$1/);
+    assert.match(text, /name ILIKE \$2 ESCAPE/);
+    assert.deepEqual(params, ['ACTIVE', '%Ana%']);
+  });
+
+  test('campaign.normalizeAudience sanea modos, estados, intereses e ids', () => {
+    const model = load('models/campaign.model.js');
+    assert.deepEqual(model.normalizeAudience({ mode: 'ALL', statuses: ['BLOCKED'], interestTypes: ['PRODUCTO'] }), {
+      mode: 'ALL',
+      statuses: ['ACTIVE'],
+      interestTypes: [],
+    });
+    assert.deepEqual(model.normalizeAudience({ mode: 'FILTER', statuses: ['active', 'RARO'], interestTypes: ['producto', 'X'] }), {
+      mode: 'FILTER',
+      statuses: ['ACTIVE'],
+      interestTypes: ['PRODUCTO'],
+    });
+    assert.deepEqual(model.normalizeAudience({ mode: 'FILTER', statuses: [] }), {
+      mode: 'FILTER',
+      statuses: ['ACTIVE'],
+      interestTypes: [],
+    });
+    assert.deepEqual(model.normalizeAudience({ mode: 'LIST', customerIds: ['3', 1, 3, 0, -2, 'x', 2.5] }), {
+      mode: 'LIST',
+      customerIds: [1, 3],
+    });
+    assert.deepEqual(model.normalizeAudience(undefined), { mode: 'ALL', statuses: ['ACTIVE'], interestTypes: [] });
+  });
+
+  test('campaign.countAudience excluye opted_out y usa filtros parametrizados', async () => {
+    fakePg.handler = async () => ({ rows: [{ total: 3 }], rowCount: 1 });
+    const model = load('models/campaign.model.js');
+    const n = await model.countAudience({
+      mode: 'FILTER',
+      statuses: ['ACTIVE'],
+      interestTypes: ['PRODUCTO'],
+    });
+    assert.equal(n, 3);
+    const { text, params } = fakePg.calls[0];
+    assert.match(text, /LEFT JOIN communication_preferences cp ON cp\.customer_id = c\.id/);
+    assert.match(text, /COALESCE\(cp\.opted_out, FALSE\) = FALSE/);
+    assert.match(text, /c\.status = ANY\(\$1::text\[\]\)/);
+    assert.match(text, /c\.interest_type = ANY\(\$2::text\[\]\)/);
+    assert.deepEqual(params, [['ACTIVE'], ['PRODUCTO']]);
+  });
+
+  test('campaign.resolveAudience limita en SQL y tambien excluye opted_out', async () => {
+    fakePg.handler = async () => ({ rows: [], rowCount: 0 });
+    const model = load('models/campaign.model.js');
+    await model.resolveAudience({ mode: 'LIST', customerIds: [4, 2, 4] }, 500);
+    const { text, params } = fakePg.calls[0];
+    assert.match(text, /COALESCE\(cp\.opted_out, FALSE\) = FALSE/);
+    assert.match(text, /c\.id = ANY\(\$1::int\[\]\)/);
+    assert.match(text, /ORDER BY c\.id ASC/);
+    assert.match(text, /LIMIT \$2/);
+    assert.deepEqual(params, [[2, 4], 500]);
+  });
+
+  test('campaign.enqueueMany usa UNNEST e idempotencia por campana y cliente', async () => {
+    fakePg.handler = async () => ({ rows: [], rowCount: 2 });
+    const model = load('models/campaign.model.js');
+    const n = await model.enqueueMany(7, [
+      { customerId: 1, phone: '519', message: 'Hola Ana' },
+      { customerId: 2, phone: '518', message: 'Hola Luis' },
+    ]);
+    assert.equal(n, 2);
+    const { text, params } = fakePg.calls[0];
+    assert.match(text, /FROM UNNEST\(\$2::int\[\], \$3::text\[\], \$4::text\[\], \$5::text\[\]\)/);
+    assert.match(text, /ON CONFLICT DO NOTHING/);
+    assert.equal(params[0], 7);
+    assert.deepEqual(params[1], [1, 2]);
+    assert.deepEqual(params[4], ['campaign:7:customer:1', 'campaign:7:customer:2']);
+    assert.equal(await model.enqueueMany(7, []), 0);
+  });
+
+  test('campaign.progressFor agrega varias campanas en una sola consulta', async () => {
+    fakePg.handler = async () => ({
+      rows: [
+        { campaign_id: 1, status: 'SENT', n: 2 },
+        { campaign_id: 1, status: 'PENDING', n: 1 },
+        { campaign_id: 2, status: 'FAILED', n: 4 },
+      ],
+      rowCount: 3,
+    });
+    const model = load('models/campaign.model.js');
+    const p = await model.progressFor([1, 2, 3]);
+    assert.equal(fakePg.calls.length, 1);
+    assert.equal(p[1].total, 3);
+    assert.equal(p[1].SENT, 2);
+    assert.equal(p[1].PENDING, 1);
+    assert.equal(p[2].total, 4);
+    assert.equal(p[2].FAILED, 4);
+    assert.equal(p[3].total, 0);
   });
 });
 

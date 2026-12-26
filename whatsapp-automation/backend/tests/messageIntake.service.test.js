@@ -10,6 +10,17 @@ jest.mock('../src/models/communicationPreference.model');
 jest.mock('../src/models/automationLog.model');
 jest.mock('../src/models/messageQueue.model');
 jest.mock('../src/services/ai.service');
+jest.mock('../src/services/assistant.service', () => ({
+  effectiveMode: jest.fn(),
+}));
+jest.mock('../src/models/botState.model');
+jest.mock('../src/models/botRule.model');
+jest.mock('../src/models/product.model');
+jest.mock('../src/services/media.service');
+jest.mock('../src/services/funnelStage.service');
+jest.mock('../src/services/evolution.service', () => ({
+  findContactName: jest.fn(),
+}));
 
 const customerModel = require('../src/models/customer.model');
 const conversationModel = require('../src/models/conversation.model');
@@ -17,12 +28,23 @@ const messageModel = require('../src/models/message.model');
 const prefsModel = require('../src/models/communicationPreference.model');
 const queueModel = require('../src/models/messageQueue.model');
 const aiService = require('../src/services/ai.service');
+const assistantService = require('../src/services/assistant.service');
+const stateModel = require('../src/models/botState.model');
+const botRuleModel = require('../src/models/botRule.model');
+const productModel = require('../src/models/product.model');
+const mediaService = require('../src/services/media.service');
+const funnelStageService = require('../src/services/funnelStage.service');
+const evolutionService = require('../src/services/evolution.service');
 const rulesService = require('../src/services/rules.service');
 const { handleInboundMessage } = require('../src/services/messageIntake.service');
 
 const CUSTOMER = { id: 1, phone: '51999000111', name: 'Cliente Prueba' };
 const CONVERSATION = { id: 10, customer_id: 1, status: 'OPEN' };
 const MESSAGE = { id: 100, conversation_id: 10, customer_id: 1 };
+
+// isUsableName es una funcion pura del modelo (no toca la base): se usa la
+// real para que el flujo de captura de nombre se comporte como en produccion.
+customerModel.isUsableName.mockImplementation(jest.requireActual('../src/models/customer.model').isUsableName);
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -40,6 +62,19 @@ beforeEach(() => {
   queueModel.cancelPendingByCustomer.mockResolvedValue();
   aiService.classifyIntent.mockResolvedValue(null); // fuerza fallback a reglas
   aiService.isEnabled.mockReturnValue(false);
+  assistantService.effectiveMode.mockResolvedValue({ mode: 'AVAILABLE' });
+  stateModel.get.mockResolvedValue(null);
+  stateModel.clear.mockResolvedValue();
+  stateModel.set.mockResolvedValue();
+  stateModel.isNameDeclined.mockResolvedValue(false);
+  stateModel.markNameDeclined.mockResolvedValue();
+  stateModel.ensureNameNotDeclined.mockResolvedValue();
+  botRuleModel.match.mockResolvedValue(null);
+  botRuleModel.incrementTrigger.mockResolvedValue();
+  productModel.search.mockResolvedValue([]);
+  mediaService.decryptMedia.mockResolvedValue(null);
+  funnelStageService.advanceFromMessage.mockResolvedValue();
+  evolutionService.findContactName.mockResolvedValue(null);
 });
 
 describe('messageIntake.service - handleInboundMessage', () => {

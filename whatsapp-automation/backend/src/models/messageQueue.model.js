@@ -48,8 +48,18 @@ async function findNextBatch(limit = 10) {
   return rows;
 }
 
+// Reclama el mensaje de forma atomica: solo pasa a PROCESSING si sigue
+// PENDING. Devuelve true si esta ejecucion lo reclamo y false si otro proceso
+// ya lo tomo (o fue cancelado/pausado entre la consulta y la actualizacion).
 async function markProcessing(id) {
-  await pool.query("UPDATE message_queue SET status = 'PROCESSING' WHERE id = $1", [id]);
+  const result = await pool.query(
+    `UPDATE message_queue
+     SET status = 'PROCESSING', updated_at = NOW()
+     WHERE id = $1 AND status = 'PENDING'
+     RETURNING id`,
+    [id]
+  );
+  return result.rowCount > 0;
 }
 
 async function markSent(id) {
@@ -86,6 +96,9 @@ async function cancelPendingByCustomer(customerId) {
 // En serverless una ejecucion puede cortarse (timeout, redeploy) justo despues
 // de marcar un mensaje como PROCESSING. Los que llevan demasiado tiempo asi
 // vuelven a PENDING para no quedar atascados para siempre.
+// El umbral por defecto (5 min) es muy superior al timeout HTTP de envio
+// (15 s en evolution.service): un mensaje PROCESSING mas viejo pertenece a un
+// proceso muerto, no a un envio en curso.
 async function requeueStale(olderThanMinutes = 5) {
   const result = await pool.query(
     `UPDATE message_queue SET status = 'PENDING'

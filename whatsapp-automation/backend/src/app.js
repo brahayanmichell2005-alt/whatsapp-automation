@@ -11,6 +11,7 @@ const path = require('path'); // <-- 1. Añadir esta importación
 
 const env = require('./config/env');
 const logger = require('./utils/logger');
+const { serializeRequest } = require('./utils/logRedact');
 const { errorHandler, notFoundHandler } = require('./middleware/errorHandler');
 
 const dashboardRoutes = require('./routes/dashboard.routes');
@@ -49,8 +50,16 @@ app.use(cors(env.CORS_ORIGIN ? { origin: env.CORS_ORIGIN.split(',').map((o) => o
 app.use(express.json({ limit: '4mb' }));
 app.use(express.urlencoded({ extended: true }));
 
-// Logging estructurado de cada request
-app.use(pinoHttp({ logger, redact: ['req.headers.authorization', 'req.headers.cookie', 'req.headers["x-webhook-token"]'] }));
+// Logging estructurado de cada request. Ademas de las cabeceras sensibles se
+// redacta el parametro ?token= de la URL (enlaces de /media) mediante un
+// serializador propio para que el JWT nunca quede escrito en los logs.
+app.use(
+  pinoHttp({
+    logger,
+    redact: ['req.headers.authorization', 'req.headers.cookie', 'req.headers["x-webhook-token"]'],
+    serializers: { req: serializeRequest },
+  })
+);
 
 // Rate limiting general de la API (proteccion basica, Seccion 28)
 const apiLimiter = rateLimit({
@@ -58,6 +67,10 @@ const apiLimiter = rateLimit({
   max: 120,
   standardHeaders: true,
   legacyHeaders: false,
+  // Respuesta JSON coherente con el resto de la API (el panel lee body.error).
+  handler: (req, res) => {
+    res.status(429).json({ error: 'Demasiadas solicitudes. Espera un momento e inténtalo de nuevo.' });
+  },
 });
 app.use('/api', apiLimiter);
 

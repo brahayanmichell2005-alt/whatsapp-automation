@@ -15,13 +15,20 @@ const { pool } = require('../config/database');
 // Eventos que el backend realmente procesa (ver evolutionEventParser).
 const WEBHOOK_EVENTS = ['MESSAGES_UPSERT', 'MESSAGES_UPDATE', 'CONNECTION_UPDATE', 'QRCODE_UPDATED'];
 
-// La URL de Evolution API se puede cambiar sin tocar Vercel: si existe la
-// clave evolution_api_url en system_settings, tiene prioridad sobre
-// EVOLUTION_API_URL. Asi se puede migrar de host (Railway -> VPS) desde el
-// propio backend. La cache evita consultar la DB en cada mensaje.
+// La URL de Evolution API se toma de EVOLUTION_API_URL (Vercel) si existe;
+// solo si falta se usa evolution_api_url de system_settings. Asi una URL
+// vieja guardada en la base no deja al backend apuntando a un host muerto.
+// La cache evita consultar la DB en cada mensaje.
 const URL_CACHE_MS = 30000;
 let cachedBaseUrl = null;
 let cachedBaseUrlAt = 0;
+
+// El estado de conexion se consulta en cada mensaje del worker y en el panel.
+// Una cache muy corta (5 s) evita repetir la misma llamada a Evolution dentro
+// de un tick o entre peticiones simultaneas sin ocultar una desconexion real.
+const CONNECTION_CACHE_MS = 5000;
+let cachedConnection = null;
+let cachedConnectionAt = 0;
 
 function instanceName() {
   return String(env.EVOLUTION_INSTANCE || '').trim();
@@ -60,6 +67,12 @@ async function getBaseUrl() {
 function clearUrlCache() {
   cachedBaseUrl = null;
   cachedBaseUrlAt = 0;
+  clearConnectionCache();
+}
+
+function clearConnectionCache() {
+  cachedConnection = null;
+  cachedConnectionAt = 0;
 }
 
 function isConfigured() {
@@ -236,21 +249,32 @@ async function getConnectionState() {
 
 // Estado para el panel. Nunca lanza: una instancia que aun no existe es
 // "DESCONECTADO" (hay que vincularla), no un error interno.
-async function checkConnection() {
+// opts.fresh = true omite la cache corta (p. ej. tras generar un QR).
+async function checkConnection(opts = {}) {
+  const fresh = Boolean(opts && opts.fresh === true);
+  if (!fresh && cachedConnection && Date.now() - cachedConnectionAt < CONNECTION_CACHE_MS) {
+    return { ...cachedConnection };
+  }
+  let result;
   if (!isConfigured()) {
-    return { status: 'ERROR', reason: `Faltan variables: ${missingConfig().join(', ')}` };
-  }
-  try {
-    const data = await getConnectionState();
-    const state = extractState(data);
-    return { status: mapConnectionStatus(state), state, instance: instanceName() };
-  } catch (err) {
-    if (err.instanceMissing) {
-      return { status: 'DISCONNECTED', state: 'not_created', instance: instanceName() };
+    result = { status: 'ERROR', reason: `Faltan variables: ${missingConfig().join(', ')}` };
+  } else {
+    try {
+      const data = await getConnectionState();
+      const state = extractState(data);
+      result = { status: mapConnectionStatus(state), state, instance: instanceName() };
+    } catch (err) {
+      if (err.instanceMissing) {
+        result = { status: 'DISCONNECTED', state: 'not_created', instance: instanceName() };
+      } else {
+        logger.warn({ err: err.message }, 'No se pudo consultar el estado de WhatsApp');
+        result = { status: 'ERROR', reason: err.message, code: err.code || null };
+      }
     }
-    logger.warn({ err: err.message }, 'No se pudo consultar el estado de WhatsApp');
-    return { status: 'ERROR', reason: err.message, code: err.code || null };
   }
+  cachedConnection = { ...result };
+  cachedConnectionAt = Date.now();
+  return { ...result };
 }
 
 function webhookConfig() {
@@ -621,4 +645,5 @@ module.exports = {
   mapConnectionStatus,
   getBaseUrl,
   clearUrlCache,
+  clearConnectionCache,
 };

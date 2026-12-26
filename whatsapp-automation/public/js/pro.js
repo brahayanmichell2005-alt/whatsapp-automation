@@ -78,7 +78,7 @@
       const crumb = $('crumb-view');
       if (crumb) crumb.textContent = CRUMBS[btn.dataset.tab] || 'WhatsApp Pro';
       if (btn.dataset.tab === 'tab-dashboard') loadStats();
-      if (btn.dataset.tab === 'tab-campaigns') { loadCampaigns(); ensureAudienceList(); }
+      if (btn.dataset.tab === 'tab-campaigns') { loadCampaigns(); ensureAudienceList(); updateAudienceSummary(); }
       if (btn.dataset.tab === 'tab-bot') loadRules();
     });
   });
@@ -192,31 +192,81 @@
   // Campanas masivas
   // ---------------------------------------------------------------------
   const MAX_RECIPIENTS = 500;
-  const camp = { customers: [], loaded: false, selected: new Set() };
+  const AUDIENCE_PAGE_SIZE = 100;
+  const camp = {
+    customers: [],
+    loaded: false,
+    selected: new Set(),
+    search: '',
+    offset: 0,
+    total: 0,
+    requestId: 0,
+  };
+  const audienceCount = { seq: 0, timer: null };
 
-  async function ensureAudienceList() {
-    if (camp.loaded) return;
+  function updateListSum() {
+    const el = $('cp-list-sum');
+    if (el) el.textContent = `${camp.selected.size} seleccionado${camp.selected.size === 1 ? '' : 's'}`;
+  }
+
+  // Carga una pagina de contactos para la seleccion manual (busqueda en el
+  // servidor, no en el navegador). `append` agrega la pagina siguiente.
+  async function loadAudiencePage(offset, options = {}) {
+    const requestId = camp.requestId + 1;
+    camp.requestId = requestId;
+    const q = (($('cp-list-search') || {}).value || '').trim();
+    camp.search = q;
+    const safeOffset = Math.max(0, Number(offset) || 0);
+    const params = new URLSearchParams();
+    params.set('limit', String(AUDIENCE_PAGE_SIZE));
+    params.set('offset', String(safeOffset));
+    if (q) params.set('search', q);
+    const countParams = new URLSearchParams();
+    if (q) countParams.set('search', q);
+    const box = $('cp-list');
+    if (box && !camp.loaded) box.innerHTML = '<p class="empty-note">Cargando contactos...</p>';
     try {
-      camp.customers = await apiFetch('/api/customers?limit=200');
+      const [customers, count] = await Promise.all([
+        apiFetch(`/api/customers?${params.toString()}`),
+        apiFetch(`/api/customers/count${q ? `?${countParams.toString()}` : ''}`),
+      ]);
+      if (requestId !== camp.requestId) return;
+      const incoming = Array.isArray(customers) ? customers : [];
+      if (options.append) {
+        const seen = new Set(camp.customers.map((c) => Number(c.id)));
+        camp.customers = camp.customers.concat(incoming.filter((c) => !seen.has(Number(c.id))));
+      } else {
+        camp.customers = incoming;
+      }
+      camp.offset = safeOffset + incoming.length;
+      camp.total = Number(count && count.total) || 0;
       camp.loaded = true;
       renderAudienceList();
       updateAudienceSummary();
       updatePreview();
     } catch (err) {
+      if (requestId !== camp.requestId) return;
       toast(`No se pudieron cargar los contactos: ${err.message}`, 'error');
+      if (box && !camp.loaded) box.innerHTML = '<p class="empty-note">Sin resultados.</p>';
+      renderAudienceList();
     }
+  }
+
+  async function ensureAudienceList() {
+    if (camp.loaded) return;
+    await loadAudiencePage(0);
   }
 
   function renderAudienceList() {
     const box = $('cp-list');
     if (!box) return;
-    const q = (($('cp-list-search') || {}).value || '').trim().toLowerCase();
-    const visibles = camp.customers.filter((c) => {
-      if (!q) return true;
-      return String(c.name || '').toLowerCase().includes(q) || String(c.phone || '').includes(q);
-    });
+    const hayMas = camp.customers.length < camp.total;
+    if (!camp.customers.length) {
+      box.innerHTML = '<p class="empty-note">Sin resultados.</p>';
+      return;
+    }
     box.innerHTML =
-      visibles
+      camp.customers
         .map(
           (c) => `<label class="cp-list-item">
             <input type="checkbox" data-cp-cust="${esc(c.id)}" ${camp.selected.has(Number(c.id)) ? 'checked' : ''} />
@@ -224,7 +274,10 @@
             <span class="ph">${esc(c.phone)}</span>
           </label>`
         )
-        .join('') || '<p class="empty-note">Sin resultados.</p>';
+        .join('') +
+      (hayMas
+        ? `<button type="button" class="btn btn-secondary cp-more" id="cp-list-more">Cargar más (${camp.customers.length} de ${camp.total})</button>`
+        : '');
     box.querySelectorAll('[data-cp-cust]').forEach((chk) => {
       chk.addEventListener('change', () => {
         const id = Number(chk.dataset.cpCust);
@@ -234,6 +287,15 @@
         updatePreview();
       });
     });
+    const more = $('cp-list-more');
+    if (more) {
+      more.addEventListener('click', () => {
+        if (more.disabled) return;
+        more.disabled = true;
+        more.textContent = 'Cargando...';
+        loadAudiencePage(camp.offset, { append: true });
+      });
+    }
   }
 
   function audienceFilter() {
@@ -243,28 +305,60 @@
     return { statuses, interests };
   }
 
-  function updateAudienceSummary() {
+  function audienceFromFilter() {
+    const { statuses, interests } = audienceFilter();
+    const audience = { mode: 'FILTER', statuses: statuses.length ? statuses : ['ACTIVE'] };
+    if (interests.length) audience.interestTypes = interests;
+    return audience;
+  }
+
+  // Conteo exacto de la audiencia en el servidor (excluye opt-out y aplica el
+  // mismo SQL que usara la campana). Para LIST se usa la seleccion local.
+  async function updateAudienceSummary() {
     const sum = $('cp-aud-sum');
     const mode = ($('cp-mode') || {}).value || 'ALL';
+    updateListSum();
     if (!sum) return;
-    let label = '';
-    if (mode === 'ALL') {
-      const n = camp.customers.filter((c) => c.status === 'ACTIVE').length;
-      label = camp.loaded
-        ? `Audiencia: todos los contactos activos (${n} aprox., tope ${MAX_RECIPIENTS})`
-        : 'Audiencia: todos los contactos activos';
-    } else if (mode === 'FILTER') {
-      const { statuses, interests } = audienceFilter();
-      const n = camp.customers.filter((c) => {
-        const okS = statuses.length ? statuses.includes(c.status) : c.status === 'ACTIVE';
-        const okI = interests.length ? interests.includes(c.interest_type) : true;
-        return okS && okI;
-      }).length;
-      label = camp.loaded ? `Audiencia según filtro: ${n} aprox.` : 'Audiencia según filtro';
-    } else {
-      label = `Audiencia manual: ${camp.selected.size} seleccionados`;
+
+    if (mode === 'LIST') {
+      audienceCount.seq += 1;
+      clearTimeout(audienceCount.timer);
+      const n = camp.selected.size;
+      sum.classList.remove('warn');
+      sum.textContent = `Audiencia manual: ${n} seleccionado${n === 1 ? '' : 's'}`;
+      return;
     }
-    sum.textContent = label;
+
+    const audience = mode === 'ALL' ? { mode: 'ALL' } : audienceFromFilter();
+    const seq = audienceCount.seq + 1;
+    audienceCount.seq = seq;
+    sum.classList.remove('warn');
+    sum.textContent = mode === 'ALL'
+      ? 'Audiencia: calculando contactos activos...'
+      : 'Audiencia: calculando según filtro...';
+    clearTimeout(audienceCount.timer);
+    audienceCount.timer = setTimeout(async () => {
+      if (seq !== audienceCount.seq) return;
+      try {
+        const r = await apiFetch('/api/campaigns/audience-count', {
+          method: 'POST',
+          body: JSON.stringify({ audience }),
+        });
+        if (seq !== audienceCount.seq) return;
+        const total = Number(r && r.total) || 0;
+        const max = Number(r && r.maxRecipients) || MAX_RECIPIENTS;
+        const etiqueta = mode === 'ALL' ? 'todos los contactos activos' : 'según filtro';
+        const excede = total > max;
+        sum.classList.toggle('warn', excede);
+        sum.textContent = excede
+          ? `Audiencia ${etiqueta}: ${total} contactos (supera el tope de ${max}; ajusta el filtro)`
+          : `Audiencia ${etiqueta}: ${total} contacto${total === 1 ? '' : 's'} (tope ${max})`;
+      } catch (err) {
+        if (seq !== audienceCount.seq) return;
+        sum.classList.add('warn');
+        sum.textContent = `Audiencia: no se pudo calcular (${err.message})`;
+      }
+    }, 250);
   }
 
   // Vista previa tipo WhatsApp: *negrita*, _cursiva_ y variables sustituidas.
@@ -409,7 +503,15 @@
     const msg = $('cp-message');
     if (msg) msg.addEventListener('input', () => { updateCharCount(); updatePreview(); });
     const search = $('cp-list-search');
-    if (search) search.addEventListener('input', renderAudienceList);
+    if (search) {
+      let searchTimer = null;
+      search.addEventListener('input', () => {
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => loadAudiencePage(0), 300);
+      });
+    }
+    const filterBox = $('cp-filter-box');
+    if (filterBox) filterBox.addEventListener('change', () => updateAudienceSummary());
     document.querySelectorAll('[data-cpvar]').forEach((chip) => {
       chip.addEventListener('click', () => {
         const ta = $('cp-message');
@@ -563,28 +665,36 @@
   bindRules();
 
   // ---------------------------------------------------------------------
-  // Contactos: busqueda + filtros client-side sobre la tabla de app.js
+  // Contactos: busqueda + filtros + paginacion resueltos en el servidor
+  // (app.js expone loadCustomers y customersState con el estado actual).
   // ---------------------------------------------------------------------
-  function filterCustomerRows() {
-    const q = (($('cust-search') || {}).value || '').trim().toLowerCase();
-    const status = ($('cust-filter-status') || {}).value || 'ALL';
-    const interest = ($('cust-filter-interest') || {}).value || 'ALL';
-    document.querySelectorAll('#table-customers tbody tr').forEach((tr) => {
-      const cells = tr.cells;
-      if (!cells || cells.length < 5) return;
-      const okQ = !q || tr.textContent.toLowerCase().includes(q);
-      const okS = status === 'ALL' || cells[3].textContent.trim() === status;
-      const okI = interest === 'ALL' || cells[4].textContent.trim() === interest;
-      tr.style.display = okQ && okS && okI ? '' : 'none';
-    });
-  }
   (function bindContacts() {
     const search = $('cust-search');
     const fStatus = $('cust-filter-status');
     const fInterest = $('cust-filter-interest');
-    if (search) search.addEventListener('input', filterCustomerRows);
-    if (fStatus) fStatus.addEventListener('change', filterCustomerRows);
-    if (fInterest) fInterest.addEventListener('change', filterCustomerRows);
+    let timer = null;
+    if (search) {
+      search.addEventListener('input', () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => loadCustomers({ page: 1, withFunnel: false }), 300);
+      });
+    }
+    [fStatus, fInterest].forEach((sel) => {
+      if (sel) sel.addEventListener('change', () => loadCustomers({ page: 1 }));
+    });
+    const prev = $('cust-prev');
+    if (prev) {
+      prev.addEventListener('click', () => {
+        if (customersState.page <= 1) return;
+        loadCustomers({ page: customersState.page - 1, withFunnel: false });
+      });
+    }
+    const next = $('cust-next');
+    if (next) {
+      next.addEventListener('click', () => {
+        loadCustomers({ page: customersState.page + 1, withFunnel: false });
+      });
+    }
   })();
 
   // ---------------------------------------------------------------------

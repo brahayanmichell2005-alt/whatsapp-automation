@@ -10,7 +10,8 @@
 //
 // Flujo (Seccion 11):
 //   Buscar mensaje pendiente -> automatizacion -> horario -> consentimiento
-//   -> limites -> conexion -> esperar intervalo -> enviar -> registrar resultado
+//   -> esperar intervalo -> conexion -> limites -> concurrencia -> reclamar
+//   -> enviar -> registrar resultado
 
 const env = require('../config/env');
 const logger = require('../utils/logger');
@@ -31,11 +32,24 @@ const businessHours = require('../utils/businessHours');
 
 const POLL_INTERVAL_MS = 5000;
 const LOCK_NAME = 'message_worker_tick';
-// Margen antes del limite de tiempo para que la llamada a Evolution API y el
-// registro del resultado terminen dentro de la ejecucion.
-const SEND_SAFETY_MS = 8000;
+// La llamada HTTP a Evolution API tiene un timeout de 15 s (evolution.service).
+// Antes de iniciar otro envio en la misma ejecucion se exige que queden al
+// menos 15 s + 5 s para registrar el resultado antes del deadline.
+const EVOLUTION_HTTP_TIMEOUT_MS = 15000;
+const SEND_SAFETY_MS = EVOLUTION_HTTP_TIMEOUT_MS + 5000;
+// Un mensaje PROCESSING mas de 5 minutos pertenece a un proceso que murio:
+// el timeout de envio es 15 s, asi que 5 min no puede ser un envio en curso.
 const STALE_PROCESSING_MINUTES = 5;
+// El candado dura todo el presupuesto + este margen. Mientras el proceso siga
+// vivo lo libera en finally; el margen cubre un cierre abrupto o latencia de DB
+// para que otro tick no tome la cola antes de tiempo.
+const LOCK_MARGIN_SECONDS = 30;
 let stopping = false;
+
+// TTL (segundos) del candado del worker para un presupuesto dado.
+function lockTtlSecondsFor(budgetMs) {
+  return Math.ceil((budgetMs || 30000) / 1000) + LOCK_MARGIN_SECONDS;
+}
 
 function randomDelayMs() {
   const min = env.MIN_DELAY_SECONDS * 1000;
@@ -94,7 +108,16 @@ async function processOne(item, { deadline = null } = {}) {
     return 'deferred';
   }
 
-  // 5. Limites (minuto/hora/dia)
+  // 5. Conexion de WhatsApp. Se comprueba ANTES de consumir limites o cupos:
+  //    si WhatsApp esta desconectado, cada tick no debe quemar la cuota
+  //    minuto/hora/dia ni tomar el semaforo de concurrencia para nada.
+  const connection = await evolutionService.checkConnection();
+  if (connection.status !== 'CONNECTED') {
+    logger.warn({ id: item.id, connection }, 'WhatsApp no esta conectado, mensaje queda pendiente');
+    return 'skipped';
+  }
+
+  // 6. Limites (minuto/hora/dia)
   const limitCheck = await rateLimiter.checkSendLimits();
   if (!limitCheck.allowed) {
     logger.warn({ id: item.id, reason: limitCheck.reason }, 'Limite de envio alcanzado, se reintentara mas tarde');
@@ -106,7 +129,7 @@ async function processOne(item, { deadline = null } = {}) {
     return 'skipped';
   }
 
-  // 6. Concurrencia
+  // 7. Concurrencia
   const gotSlot = await rateLimiter.acquireConcurrencySlot();
   if (!gotSlot) {
     logger.info({ id: item.id }, 'Sin cupo de concurrencia disponible, se reintentara');
@@ -117,25 +140,25 @@ async function processOne(item, { deadline = null } = {}) {
   const scheduledId = item.scheduled_message_id || null;
 
   try {
-    // 7. Conexion de WhatsApp
-    const connection = await evolutionService.checkConnection();
-    if (connection.status !== 'CONNECTED') {
-      logger.warn({ id: item.id, connection }, 'WhatsApp no esta conectado, mensaje queda pendiente');
+    // 8. Reclamo atomico: solo se envia si este proceso paso el mensaje de
+    //    PENDING a PROCESSING. Si otro proceso lo tomo (o fue cancelado o
+    //    pausado entre la consulta y la actualizacion), no se envia.
+    const claimed = await queueModel.markProcessing(item.id);
+    if (claimed === false) {
+      logger.info({ id: item.id }, 'El mensaje ya fue tomado por otro proceso; se omite');
       return 'skipped';
     }
 
-    await queueModel.markProcessing(item.id);
-
     if (waitMs > 0) await sleep(waitMs);
 
-    // 8. Envio. Los chats @lid no tienen un telefono real: se usa el JID
+    // 9. Envio. Los chats @lid no tienen un telefono real: se usa el JID
     // completo guardado en el cliente; el resto sigue enviando por telefono.
     const customer = await customerModel.findById(item.customer_id);
     const recipient = (customer && customer.remote_jid) || item.phone;
     const result = await evolutionService.sendTextMessage(recipient, item.message);
     sent = true;
 
-    // 9. Registrar resultado. Si falla el registro NO se devuelve el mensaje a
+    // 10. Registrar resultado. Si falla el registro NO se devuelve el mensaje a
     // PENDING: ya salio a WhatsApp y reintentarlo duplicaria el envio.
     try {
       await queueModel.markSent(item.id);
@@ -242,7 +265,7 @@ async function processOne(item, { deadline = null } = {}) {
 // El candado en la base garantiza que dos ejecuciones no se pisen.
 async function tick({ budgetMs = null } = {}) {
   const deadline = budgetMs ? Date.now() + budgetMs : null;
-  const lockTtlSeconds = Math.ceil((budgetMs || 30000) / 1000) + 15;
+  const lockTtlSeconds = lockTtlSecondsFor(budgetMs);
 
   let locked = false;
   const summary = { locked: false, processed: 0, sent: 0, failed: 0, requeued: 0 };
@@ -329,4 +352,14 @@ if (require.main === module) {
   loop();
 }
 
-module.exports = { processOne, tick, loop, shutdown };
+module.exports = {
+  processOne,
+  tick,
+  loop,
+  shutdown,
+  lockTtlSecondsFor,
+  SEND_SAFETY_MS,
+  STALE_PROCESSING_MINUTES,
+  LOCK_MARGIN_SECONDS,
+  EVOLUTION_HTTP_TIMEOUT_MS,
+};

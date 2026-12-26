@@ -58,6 +58,15 @@ async function release(counterKey) {
   );
 }
 
+// Deshace una reserva de cupo rechazada (p. ej. si el limite por hora o por
+// dia no se cumplio despues de haber incrementado el contador del minuto).
+async function decrement(counterKey) {
+  await pool.query(
+    'UPDATE rate_counters SET hits = GREATEST(hits - 1, 0) WHERE counter_key = $1',
+    [counterKey]
+  );
+}
+
 // Borra ventanas viejas (llamado por el worker en cada ciclo).
 async function purgeExpired() {
   const result = await pool.query(
@@ -66,4 +75,4 @@ async function purgeExpired() {
   return result.rowCount;
 }
 
-module.exports = { increment, acquire, acquireLimited, release, purgeExpired };
+module.exports = { increment, acquire, acquireLimited, release, decrement, purgeExpired };

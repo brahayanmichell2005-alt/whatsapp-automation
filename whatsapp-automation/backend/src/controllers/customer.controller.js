@@ -3,12 +3,40 @@
 const customerModel = require('../models/customer.model');
 const { validateCreateCustomer, validateUpdateCustomer } = require('../validators/customer.validator');
 
+const VALID_STATUSES = ['ACTIVE', 'BLOCKED', 'ARCHIVED'];
+const VALID_INTEREST_TYPES = ['PRODUCTO', 'SERVICIO', 'INDECISO'];
+
+// Normaliza los filtros de la lista: valores fuera de catalogo se ignoran en
+// vez de romper la consulta.
+function normalizeFilters(query = {}) {
+  const search = String(query.search || '').trim().slice(0, 120);
+  const statusRaw = String(query.status || '').trim().toUpperCase();
+  const status = VALID_STATUSES.includes(statusRaw) ? statusRaw : '';
+  const interestRaw = String(query.interestType || query.interest_type || '').trim().toUpperCase();
+  const interestType = VALID_INTEREST_TYPES.includes(interestRaw) ? interestRaw : '';
+  return { search, status, interestType };
+}
+
 async function list(req, res, next) {
   try {
-    const limit = Math.min(parseInt(req.query.limit, 10) || 50, 200);
-    const offset = parseInt(req.query.offset, 10) || 0;
-    const customers = await customerModel.list({ limit, offset });
+    const rawLimit = parseInt(req.query.limit, 10);
+    const limit = Math.min(Math.max(Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 50, 1), 200);
+    const rawOffset = parseInt(req.query.offset, 10);
+    const offset = Math.max(Number.isFinite(rawOffset) ? rawOffset : 0, 0);
+    const filters = normalizeFilters(req.query);
+    const customers = await customerModel.list({ limit, offset, ...filters });
     res.json(customers);
+  } catch (err) {
+    next(err);
+  }
+}
+
+// Total de clientes con los mismos filtros de la lista (para paginar).
+async function count(req, res, next) {
+  try {
+    const filters = normalizeFilters(req.query);
+    const total = await customerModel.count(filters);
+    res.json({ total });
   } catch (err) {
     next(err);
   }
@@ -100,4 +128,4 @@ async function remove(req, res, next) {
   }
 }
 
-module.exports = { list, getById, create, update, remove };
+module.exports = { list, count, getById, create, update, remove };

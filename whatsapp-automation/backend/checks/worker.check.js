@@ -46,12 +46,20 @@ function makeWorld(extra = {}) {
       w.batchCalls += 1;
       return w.queue.filter((i) => i.status === 'PENDING').slice(0, 3);
     },
-    markProcessing: async (id) => { rec('markProcessing'); w.queue.find((i) => i.id === id).status = 'PROCESSING'; },
+    markProcessing: async (id) => {
+      rec('markProcessing');
+      if (w.claimDenied) return false; // simula que otro proceso lo reclamo antes
+      const it = w.queue.find((i) => i.id === id);
+      if (!it || it.status !== 'PENDING') return false;
+      it.status = 'PROCESSING';
+      return true;
+    },
     markSent: async (id) => { rec('markSent'); w.queue.find((i) => i.id === id).status = 'SENT'; },
     markFailed: async (id) => { rec('markFailed'); w.queue.find((i) => i.id === id).status = 'FAILED'; },
     incrementAttempt: async (id) => { rec('incrementAttempt'); const it = w.queue.find((i) => i.id === id); it.status = 'PENDING'; it.attempts += 1; },
-    requeueStale: async () => {
+    requeueStale: async (minutes) => {
       rec('requeueStale');
+      w.requeueMinutes = minutes;
       if (w.requeueError) throw new Error(w.requeueError);
       return 0;
     },
@@ -87,11 +95,21 @@ function makeWorld(extra = {}) {
       return w.counters[key];
     },
     release: async (key) => { w.counters[key] = Math.max(0, (w.counters[key] || 0) - 1); rec('slotRelease'); },
+    decrement: async (key) => { w.counters[key] = Math.max(0, (w.counters[key] || 0) - 1); rec('decrement'); },
     purgeExpired: async () => rec('purge'),
   });
   inject('models/workerLock.model.js', {
-    acquire: async () => { rec('lockAcquire'); return w.lockFree; },
-    release: async () => rec('lockRelease'),
+    acquire: async (name, ttl) => {
+      rec('lockAcquire');
+      w.lockArgs = { name, ttl };
+      if (!w.lockFree || w.lockHeld) return false;
+      w.lockHeld = true;
+      return true;
+    },
+    release: async () => {
+      rec('lockRelease');
+      w.lockHeld = false;
+    },
   });
   inject('services/evolution.service.js', {
     checkConnection: async () => w.connection,
@@ -173,14 +191,33 @@ describe('Worker de envio', () => {
     assert.equal(world.count('log:queue_send'), 2);
   });
 
-  test('WhatsApp desconectado: no marca PROCESSING y libera el cupo de concurrencia', async () => {
+  test('WhatsApp desconectado: no marca PROCESSING, no consume limites ni concurrencia', async () => {
     const { world, worker } = fresh();
     world.connection = { status: 'DISCONNECTED' };
-    world.queue = [item(1)];
-    await worker.tick({ budgetMs: 45000 });
+    world.queue = [item(1), item(2)];
+    const r1 = await worker.tick({ budgetMs: 45000 });
+    const r2 = await worker.tick({ budgetMs: 45000 });
+    assert.equal(r1.sent, 0);
+    assert.equal(r2.sent, 0);
+    assert.equal(world.count('send'), 0);
     assert.equal(world.count('markProcessing'), 0);
+    assert.equal(world.count('increment'), 0, 'varios ticks desconectados no queman cupos minuto/hora/dia');
+    assert.equal(world.count('decrement'), 0);
+    assert.equal(world.count('slotAcquire'), 0, 'no toma el semaforo de concurrencia');
+    assert.equal(world.count('slotRelease'), 0);
+    assert.equal(world.queue.every((i) => i.status === 'PENDING'), true);
+  });
+
+  test('si otro proceso reclamo el mensaje, no lo envia, libera el cupo y se detiene', async () => {
+    const { world, worker } = fresh({}, { claimDenied: true });
+    world.queue = [item(1)];
+    const r = await worker.tick({ budgetMs: 45000 });
+    assert.equal(r.sent, 0);
+    assert.equal(world.count('send'), 0);
+    assert.equal(world.count('markProcessing'), 1);
     assert.equal(world.count('slotAcquire'), 1);
-    assert.equal(world.count('slotRelease'), 1);
+    assert.equal(world.count('slotRelease'), 1, 'el cupo tomado se libera aunque no se envie');
+    assert.equal(world.batchCalls, 1, 'no entra en bucle caliente');
     assert.equal(world.queue[0].status, 'PENDING');
   });
 
@@ -240,7 +277,7 @@ describe('Worker de envio', () => {
     const { world, worker } = fresh({ MIN_DELAY_SECONDS: 30, MAX_DELAY_SECONDS: 30 });
     world.settings.worker_last_send_at = String(Date.now() - 60000);
     world.queue = [item(1)];
-    const r = await worker.tick({ budgetMs: 10000 });
+    const r = await worker.tick({ budgetMs: 45000 });
     assert.equal(r.sent, 1);
   });
 
@@ -259,6 +296,66 @@ describe('Worker de envio', () => {
     assert.equal(r.error, 'db caida');
     assert.equal(world.count('send'), 0);
     assert.equal(world.count('lockRelease'), 1, 'el candado se libera aunque algo falle');
+  });
+
+  test('el candado dura el presupuesto mas un margen de 30 s', async () => {
+    const { world, worker } = fresh();
+    world.queue = [item(1)];
+    await worker.tick({ budgetMs: 45000 });
+    assert.equal(world.lockArgs.name, 'message_worker_tick');
+    assert.equal(world.lockArgs.ttl, 75, '45 s de presupuesto + 30 s de margen');
+    assert.equal(worker.LOCK_MARGIN_SECONDS, 30);
+    assert.equal(worker.lockTtlSecondsFor(45000), 75);
+    assert.equal(worker.lockTtlSecondsFor(10000), 40);
+    assert.equal(worker.lockTtlSecondsFor(), 60, 'sin presupuesto usa 30 s + margen');
+  });
+
+  test('requeueStale usa 5 minutos, muy por encima del timeout HTTP de Evolution', async () => {
+    const { world, worker } = fresh();
+    world.queue = [];
+    await worker.tick({ budgetMs: 45000 });
+    assert.equal(world.requeueMinutes, 5);
+    assert.equal(worker.STALE_PROCESSING_MINUTES, 5);
+    assert.ok(
+      worker.STALE_PROCESSING_MINUTES * 60 * 1000 > worker.EVOLUTION_HTTP_TIMEOUT_MS * 4,
+      'un PROCESSING de 5 min no puede ser un envio en curso de 15 s'
+    );
+    assert.ok(
+      worker.SEND_SAFETY_MS >= worker.EVOLUTION_HTTP_TIMEOUT_MS + 5000,
+      'el margen de envio cubre el timeout HTTP mas el registro del resultado'
+    );
+  });
+
+  test('dos ticks simultaneos: solo uno toma el candado y envia; el otro sale sin tocar la cola', async () => {
+    const { world, worker } = fresh({}, {
+      send: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return { externalMessageId: 'ext-ok' };
+      },
+    });
+    world.queue = [item(1), item(2)];
+    const [a, b] = await Promise.all([worker.tick({ budgetMs: 45000 }), worker.tick({ budgetMs: 45000 })]);
+    const locked = [a, b].filter((r) => r.locked);
+    const active = [a, b].filter((r) => !r.locked);
+    assert.equal(locked.length, 1, 'exactamente una ejecucion se queda con el candado');
+    assert.equal(active.length, 1);
+    assert.equal(active[0].sent, 2, 'solo la duena del candado envia');
+    assert.equal(world.count('send'), 2, 'ningun mensaje se envia dos veces');
+    assert.equal(world.count('lockRelease'), 1, 'solo libera quien tomo el candado');
+    assert.equal(world.queue.every((i) => i.status === 'SENT'), true);
+  });
+
+  test('sin tiempo para el timeout HTTP + registro, difiere sin gastar limites', async () => {
+    const { world, worker } = fresh();
+    world.queue = [item(1)];
+    // Presupuesto menor que SEND_SAFETY_MS (20 s): no alcanza ni para un envio.
+    const r = await worker.tick({ budgetMs: 19000 });
+    assert.equal(r.sent, 0);
+    assert.equal(world.count('send'), 0);
+    assert.equal(world.count('markProcessing'), 0);
+    assert.equal(world.count('increment'), 0);
+    assert.equal(world.queue[0].status, 'PENDING');
+    assert.ok(worker.SEND_SAFETY_MS >= 20000);
   });
 });
 
@@ -287,6 +384,44 @@ describe('Limites de envio (rateLimiter.service)', () => {
     assert.equal((await rl.checkSendLimits()).allowed, true);
     assert.equal((await rl.checkSendLimits()).allowed, true);
     assert.deepEqual(await rl.checkSendLimits(), { allowed: false, reason: 'MAX_MESSAGES_PER_HOUR' });
+  });
+
+  test('si un limite posterior rechaza, devuelve los cupos reservados (sin consumo parcial)', async () => {
+    setEnv({
+      ...BASE_ENV,
+      MAX_MESSAGES_PER_MINUTE: 20,
+      MAX_MESSAGES_PER_HOUR: 1,
+      MAX_MESSAGES_PER_DAY: 1000,
+    });
+    const world = makeWorld();
+    const rl = load('services/rateLimiter.service.js');
+    assert.deepEqual(await rl.checkSendLimits(), { allowed: true });
+    const keys = Object.keys(world.counters);
+    const minuteKey = keys.find((k) => k.startsWith('rl:minute:'));
+    const hourKey = keys.find((k) => k.startsWith('rl:hour:'));
+    const dayKey = keys.find((k) => k.startsWith('rl:day:'));
+    assert.equal(world.counters[minuteKey], 1);
+    assert.equal(world.counters[hourKey], 1);
+    assert.equal(world.counters[dayKey], 1);
+
+    assert.deepEqual(await rl.checkSendLimits(), { allowed: false, reason: 'MAX_MESSAGES_PER_HOUR' });
+    assert.equal(world.counters[minuteKey], 1, 'el minuto no queda consumido por el intento rechazado');
+    assert.equal(world.counters[hourKey], 1, 'la hora no supera su limite');
+    assert.equal(world.counters[dayKey], 1, 'el dia ni siquiera se incrementa');
+  });
+
+  test('si el limite por minuto rechaza, devuelve el incremento rechazado', async () => {
+    setEnv({ ...BASE_ENV, MAX_MESSAGES_PER_MINUTE: 1, MAX_MESSAGES_PER_HOUR: 200, MAX_MESSAGES_PER_DAY: 1000 });
+    const world = makeWorld();
+    const rl = load('services/rateLimiter.service.js');
+    assert.equal((await rl.checkSendLimits()).allowed, true);
+    const keys = Object.keys(world.counters);
+    const minuteKey = keys.find((k) => k.startsWith('rl:minute:'));
+    const hourKey = keys.find((k) => k.startsWith('rl:hour:'));
+    assert.deepEqual(await rl.checkSendLimits(), { allowed: false, reason: 'MAX_MESSAGES_PER_MINUTE' });
+    assert.equal(world.counters[minuteKey], 1);
+    assert.equal(world.counters[hourKey], 1, 'la hora no se toca si el minuto rechaza');
+    assert.equal(world.count('decrement'), 1, 'solo se deshace el incremento rechazado');
   });
 
   test('semaforo de concurrencia: respeta el maximo y devuelve el cupo si no cabe', async () => {

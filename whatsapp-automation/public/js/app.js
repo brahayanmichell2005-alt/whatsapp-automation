@@ -44,15 +44,41 @@ async function apiFetch(path, options = {}) {
   const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
   if (currentToken) headers.Authorization = `Bearer ${currentToken}`;
 
-  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  // Timeout por defecto (20 s) para que una peticion colgada no deje la UI
+  // esperando para siempre; se puede ajustar con options.timeoutMs.
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 20000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const fetchOptions = { ...options, headers, signal: controller.signal };
+  delete fetchOptions.timeoutMs;
 
-  if (res.status === 401) {
+  let res;
+  try {
+    res = await fetch(`${API_BASE}${path}`, fetchOptions);
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error('La solicitud tardó demasiado. Revisa tu conexión e inténtalo de nuevo.');
+    }
+    throw new Error('No se pudo conectar con el servidor. Revisa tu conexión e inténtalo de nuevo.');
+  } finally {
+    clearTimeout(timer);
+  }
+
+  // Un 401 en el login son credenciales incorrectas, no una sesion caducada:
+  // se muestra el error real del backend y no se dispara logout().
+  const esLogin = String(path).split('?')[0] === '/api/auth/login';
+  if (res.status === 401 && !esLogin) {
     logout();
     throw new Error('Sesion expirada, vuelve a iniciar sesion');
   }
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
+    // 429: el backend responde JSON con el mensaje de espera; si el cuerpo no
+    // trae texto (p. ej. un proxy), se muestra un mensaje claro igualmente.
+    if (res.status === 429 && !body.error) {
+      throw new Error('Demasiadas solicitudes. Espera un momento e inténtalo de nuevo.');
+    }
     throw new Error(body.error || `Error ${res.status}`);
   }
 
@@ -124,6 +150,9 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
 // Estado / healthcheck
 // ---------------------------------------------------------------------
 async function fetchHealth() {
+  // Con la pestaña en segundo plano no se consulta el estado (ahorra cuota y
+  // bateria); al volver a primer plano se refresca de inmediato.
+  if (document.hidden) return;
   try {
     const res = await fetch(`${API_BASE}/api/dashboard/health`);
     const data = await res.json();
@@ -186,6 +215,15 @@ function fmtDate(value) {
   if (!value) return '-';
   const d = new Date(value);
   return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString('es-PE');
+}
+
+// Hora local (HH:mm) de una fecha ISO. La vista previa del chat no debe
+// recortar la cadena UTC (slice(11, 16)), que mostraba la hora equivocada.
+function fmtTime(value) {
+  if (!value) return '';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value).slice(11, 16);
+  return d.toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
 function updateBadge(service, isUp) {
@@ -332,18 +370,115 @@ document.querySelectorAll('[data-automation]').forEach((btn) => {
 // ---------------------------------------------------------------------
 // Clientes
 // ---------------------------------------------------------------------
-async function loadCustomers() {
-  const tbody = document.querySelector('#table-customers tbody');
-  tbody.innerHTML = '<tr><td colspan="7">Cargando...</td></tr>';
+// Lista de contactos con filtros y paginacion resueltos en el servidor: solo
+// se pinta la pagina pedida, asi la tabla sigue siendo rapida con miles de
+// clientes. El embudo (Kanban) se alimenta aparte de la primera pagina (200).
+const customersState = {
+  page: 1,
+  pageSize: 50,
+  total: 0,
+  totalAll: 0,
+  requestId: 0,
+};
+
+function readCustomerFilters() {
+  const searchEl = document.getElementById('cust-search');
+  const statusEl = document.getElementById('cust-filter-status');
+  const interestEl = document.getElementById('cust-filter-interest');
+  const search = ((searchEl && searchEl.value) || '').trim();
+  const statusRaw = ((statusEl && statusEl.value) || 'ALL').trim().toUpperCase();
+  const interestRaw = ((interestEl && interestEl.value) || 'ALL').trim().toUpperCase();
+  return {
+    search,
+    status: statusRaw && statusRaw !== 'ALL' ? statusRaw : '',
+    interestType: interestRaw && interestRaw !== 'ALL' ? interestRaw : '',
+  };
+}
+
+function customerFilterParams(filters) {
+  const params = new URLSearchParams();
+  if (filters.search) params.set('search', filters.search);
+  if (filters.status) params.set('status', filters.status);
+  if (filters.interestType) params.set('interestType', filters.interestType);
+  return params;
+}
+
+function updateCustomersPager() {
+  const info = document.getElementById('cust-count');
+  const label = document.getElementById('cust-page');
+  const prev = document.getElementById('cust-prev');
+  const next = document.getElementById('cust-next');
+  const total = customersState.total;
+  const totalPages = Math.max(1, Math.ceil(total / customersState.pageSize));
+  const from = total === 0 ? 0 : (customersState.page - 1) * customersState.pageSize + 1;
+  const to = Math.min(customersState.page * customersState.pageSize, total);
+  if (info) info.textContent = `Mostrando ${from}-${to} de ${total} contacto${total === 1 ? '' : 's'}`;
+  if (label) label.textContent = `Página ${customersState.page} de ${totalPages}`;
+  if (prev) prev.disabled = customersState.page <= 1;
+  if (next) next.disabled = customersState.page >= totalPages;
+}
+
+async function loadFunnelBoard() {
   try {
     const customers = await apiFetch('/api/customers?limit=200');
-    // Badge de contactos del sidebar Pro Suite
+    renderFunnelBoard(customers);
+  } catch (err) {
+    const board = document.getElementById('funnel-board');
+    if (board) board.innerHTML = `<p class="empty-note">No se pudo cargar el embudo: ${esc(err.message)}</p>`;
+  }
+}
+
+async function loadCustomers(options = {}) {
+  const tbody = document.querySelector('#table-customers tbody');
+  if (!tbody) return;
+
+  const filters = readCustomerFilters();
+  const hasFilters = Boolean(filters.search || filters.status || filters.interestType);
+  if (options.page !== undefined) {
+    customersState.page = Math.max(1, Number(options.page) || 1);
+  }
+  customersState.pageSize = 50;
+
+  const requestId = customersState.requestId + 1;
+  customersState.requestId = requestId;
+
+  const params = customerFilterParams(filters);
+  params.set('limit', String(customersState.pageSize));
+  params.set('offset', String((customersState.page - 1) * customersState.pageSize));
+  const countParams = customerFilterParams(filters).toString();
+
+  if (!tbody.dataset.loaded) tbody.innerHTML = '<tr><td colspan="7">Cargando...</td></tr>';
+
+  try {
+    const [customers, count] = await Promise.all([
+      apiFetch(`/api/customers?${params.toString()}`),
+      apiFetch(`/api/customers/count${countParams ? `?${countParams}` : ''}`),
+    ]);
+    // Si llego una respuesta vieja (otra busqueda/pagina ya pidio despues), se
+    // descarta para no pisar la tabla con datos anteriores.
+    if (requestId !== customersState.requestId) return;
+
+    const list = Array.isArray(customers) ? customers : [];
+    customersState.total = Number(count && count.total) || 0;
+
+    // Badge del sidebar: total de contactos sin filtros. Con filtros activos se
+    // conserva el ultimo total general conocido.
+    if (!hasFilters) customersState.totalAll = customersState.total;
+    const totalAll = hasFilters ? customersState.totalAll : customersState.total;
     const contactsBadge = document.getElementById('contacts-count-badge');
     if (contactsBadge) {
-      contactsBadge.textContent = String(customers.length);
-      contactsBadge.hidden = customers.length === 0;
+      contactsBadge.textContent = String(totalAll);
+      contactsBadge.hidden = totalAll === 0;
     }
-    tbody.innerHTML = customers
+
+    const totalPages = Math.max(1, Math.ceil(customersState.total / customersState.pageSize));
+    if (customersState.page > totalPages) {
+      // Al filtrar, la pagina actual pudo quedar fuera de rango.
+      customersState.page = totalPages;
+      return loadCustomers({ withFunnel: false });
+    }
+
+    tbody.innerHTML = list
       .map(
         (c) => `<tr>
           <td>${esc(c.id)}</td>
@@ -361,12 +496,17 @@ async function loadCustomers() {
           </td>
         </tr>`
       )
-      .join('') || '<tr><td colspan="7">Sin clientes todavia.</td></tr>';
+      .join('') || `<tr><td colspan="7">${hasFilters ? 'Sin contactos que coincidan con el filtro.' : 'Sin clientes todavia.'}</td></tr>`;
+    tbody.dataset.loaded = '1';
     tbody.querySelectorAll('[data-stage-customer]').forEach((sel) => {
       sel.addEventListener('change', () => setCustomerStage(Number(sel.dataset.stageCustomer), sel.value));
     });
-    renderFunnelBoard(customers);
+    updateCustomersPager();
+
+    // El embudo muestra todo (primeros 200) y no depende del filtro de la tabla.
+    if (!hasFilters && options.withFunnel !== false) loadFunnelBoard();
   } catch (err) {
+    if (requestId !== customersState.requestId) return;
     tbody.innerHTML = `<tr><td colspan="7">Error: ${esc(err.message)}</td></tr>`;
   }
 }
@@ -752,7 +892,7 @@ async function loadChatList() {
           const modo = c.status === 'HUMAN' ? '🙋' : c.status === 'CLOSED' ? '✔️' : '';
           const stageEmoji = { NUEVO: '🆕', NEGOCIANDO: '🤝', CERRADO: '🏆' }[c.customer_funnel_stage] || '';
           const pin = c.pinned ? '<span class="chat-item-pin" title="Anclada">📌</span>' : '';
-          const hora = c.last_message_at ? String(c.last_message_at).slice(11, 16) : '';
+          const hora = fmtTime(c.last_message_at);
           return `<div class="chat-item${activa}" data-chat="${esc(c.id)}">
             <div class="chat-item-top"><span class="chat-item-name">${pin}${esc(nombre)}</span><span class="chat-item-hora">${esc(hora)}</span></div>
             <div class="chat-item-bottom"><span class="chat-item-preview">${esc(stageEmoji)} ${esc(prev || 'Sin mensajes')}</span>${unread > 0 ? `<span class="chat-unread">${unread > 9 ? '9+' : unread}</span>` : ''}<span class="chat-item-modo">${modo}</span></div>
@@ -1685,6 +1825,8 @@ async function setCustomerStage(customerId, stage) {
     });
     const conv = chatState.conversations.find((c) => c.customer_id === customerId);
     if (conv) conv.customer_funnel_stage = stage;
+    const cached = funnelCache.customers.find((c) => c.id === customerId);
+    if (cached) cached.funnel_stage = stage;
     syncChatExtras();
     renderFunnelBoardFromCache();
   } catch (err) {
@@ -2568,13 +2710,7 @@ async function importProductsFile(file, options = {}) {
   // Se compara contra TODO el catalogo (una sola consulta), no solo la pagina
   // visible, para actualizar los productos existentes en vez de duplicarlos.
   const existentes = await loadAllProductsForIO();
-  const resumen = { creados: 0, actualizados: 0, omitidos: 0, errores: [] };
-  for (let i = 0; i < rows.length; i += 1) {
-    const row = rows[i];
-    if (status) {
-      status.classList.remove('hidden');
-      status.innerHTML = `⏳ Importando ${i + 1} de ${rows.length}... (✅ ${resumen.creados} nuevos · ♻️ ${resumen.actualizados} actualizados)`;
-    }
+  const items = rows.map((row) => {
     const existente = findProductForTableRow(row, existentes);
     const body = {
       producto: row.producto,
@@ -2589,28 +2725,47 @@ async function importProductsFile(file, options = {}) {
     };
     if (row.code || !existente) body.code = row.code;
     body.active = csvActiveValue(row.active, existente ? existente.active === true : true);
+    if (existente) body.id = existente.id;
+    if (row.line !== undefined) body.line = row.line;
+    return body;
+  });
+
+  // Envio por lotes al endpoint de importacion (hasta 100 por lote en el
+  // backend; aqui 50 para mantener cada peticion ligera y evitar timeouts).
+  const BATCH_SIZE = 50;
+  const resumen = { creados: 0, actualizados: 0, omitidos: 0, errores: [] };
+  for (let start = 0; start < items.length; start += BATCH_SIZE) {
+    const batch = items.slice(start, start + BATCH_SIZE);
+    if (status) {
+      status.classList.remove('hidden');
+      status.innerHTML = `⏳ Importando ${Math.min(start + BATCH_SIZE, items.length)} de ${items.length}... (✅ ${resumen.creados} nuevos · ♻️ ${resumen.actualizados} actualizados)`;
+    }
     try {
-      if (existente) {
-        const guardado = await apiFetch(`/api/products/${existente.id}`, {
-          method: 'PUT',
-          body: JSON.stringify(body),
-        });
-        const i = existentes.findIndex((p) => Number(p.id) === Number(existente.id));
-        if (i >= 0 && guardado) existentes[i] = guardado;
-        resumen.actualizados += 1;
-      } else {
-        const creado = await apiFetch('/api/products', { method: 'POST', body: JSON.stringify(body) });
-        if (creado) existentes.push(creado);
-        resumen.creados += 1;
-      }
+      const r = await apiFetch('/api/products/import', {
+        method: 'POST',
+        body: JSON.stringify({ items: batch }),
+      });
+      resumen.creados += Number(r && r.created) || 0;
+      resumen.actualizados += Number(r && r.updated) || 0;
+      resumen.omitidos += Number(r && r.skipped) || 0;
+      const erroresLote = (r && Array.isArray(r.errors) && r.errors) || [];
+      erroresLote.forEach((e) => {
+        resumen.omitidos += 1;
+        if (resumen.errores.length < 5) {
+          const ref = e.line
+            ? `Línea ${e.line}`
+            : `Fila ${start + (Number(e.index) || 0) + 1}`;
+          resumen.errores.push(`${ref}: ${e.error || 'Error al guardar'}`);
+        }
+      });
     } catch (err) {
-      resumen.omitidos += 1;
+      // Si falla el lote completo (red, limite de peticiones), esas filas se
+      // informan como omitidas sin abortar los lotes siguientes.
+      resumen.omitidos += batch.length;
       if (resumen.errores.length < 5) {
-        resumen.errores.push(`Línea ${row.line}: ${err.message}`);
+        resumen.errores.push(`Lote ${start + 1}-${start + batch.length}: ${err.message}`);
       }
     }
-    // Pausa amable con el limite de peticiones de la API (120 por minuto).
-    await new Promise((resolve) => setTimeout(resolve, 600));
   }
   return resumen;
 }
@@ -2831,5 +2986,9 @@ if (getAuthToken()) {
 }
 
 setInterval(() => {
-  if (getAuthToken()) fetchHealth();
+  if (!document.hidden && getAuthToken()) fetchHealth();
 }, 10000);
+// Al volver a la pestaña se refresca el estado de inmediato (si hay sesion).
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && getAuthToken()) fetchHealth();
+});
