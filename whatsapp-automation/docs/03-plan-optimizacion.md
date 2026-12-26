@@ -62,7 +62,7 @@ Tras revisar los entregables, el usuario autorizó ejecutar **directamente en pr
 | 3 | 3.5 Índices y rendimiento | **Hecho parcial**: `database/performance-indexes.sql` aplicado en producción (5 índices: mensajes por conversación/id, cola por estado/id, cola por campaña/estado, clientes por `updated_at`/id, unicidad parcial de `idempotency_key`); sin `pg_trgm` ni KPIs materializados |
 | 3 | 3.6 Pausar `fetchHealth` en pestaña oculta | **Hecho** (`document.hidden` + `visibilitychange`) |
 | 3 | 3.7 Limpieza de duplicados y scripts SQL documentados | **Hecho** (ver 1.10; orden de scripts documentado en README y `database/schema.sql` sincronizado) |
-| 3 | 3.8 Jest + CI | **Hecho**: `npm ci`, `npm run check` (256/256), `npm test` (11 suites, 92/92) y `.github/workflows/ci.yml` (Node 22) |
+| 3 | 3.8 Jest + CI | **Hecho**: `npm ci`, `npm run check` (256/256), `npm test` (11 suites, 92/92) y `.github/workflows/ci.yml` (Node 22); workflow `CI` en verde sobre el commit `d2cdec8` |
 | 3 | 3.9 E2E con Playwright/jsdom y 3.10 CSP/headers | **Pendientes** (sin dependencias nuevas) |
 | 4 | Propuestas con costo | **No contratadas**: requieren cuentas, método de pago y presupuesto concreto |
 

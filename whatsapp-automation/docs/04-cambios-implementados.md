@@ -163,7 +163,35 @@
 
 ## 4. Despliegue en producción y verificación
 
-> _Sección a completar con la salida real tras el push/deploy (pendiente en el primer commit)._
+**Publicación:**
+
+- Commit `d2cdec8` («Optimiza seguridad, fiabilidad y rendimiento del CRM WhatsApp (fases 0-3)») publicado en `origin/main` del repositorio `brahayanmichell2005-alt/whatsapp-automation`. Solo se incluyeron archivos de `whatsapp-automation/` y `.github/workflows/ci.yml`; los ZIP del directorio padre no se tocaron.
+- **CI (GitHub Actions):** workflow `CI` ejecutado sobre `d2cdec8` en `main` → **completed / success** (`npm ci`, `npm run check`, `npm test`).
+- **Vercel:** el push disparó el deployment de Git `whatsapp-automation-f1cmigavx` (Ready); tras añadir `CORS_ORIGIN` a Production se hizo `vercel redeploy` del mismo commit → `whatsapp-automation-rkbmap16y`, **Ready** y aliased a `https://whatsapp-automation-peach.vercel.app` (producción). El primer intento de `vercel --prod` desde la subcarpeta falló porque el Root Directory del proyecto ya es `whatsapp-automation`; se resolvió con `vercel redeploy` del deployment del commit.
+- **Rollback disponible:** Vercel permite promover el deployment anterior (`whatsapp-automation-g3eemgvgf`, 8 días antes) o `git revert d2cdec8`. La migración SQL es aditiva; para revertir índices: `DROP INDEX IF EXISTS idx_messages_conversation_id_desc, idx_queue_status_id, idx_queue_campaign_status, idx_customers_updated_id, uq_message_queue_idempotency_key;`.
+
+**Verificación real contra producción (2026-12-26):**
+
+| Comprobación | Resultado observado |
+|---|---|
+| `GET /api/dashboard/health` | `200` · `{"backend":"UP","database":"UP","whatsapp":"DISCONNECTED",…}` |
+| `GET /api/instance/status` | `200` · `{"status":"DISCONNECTED","state":"close","instance":"whatsapp-bot"}` |
+| `GET /api/ruta-inexistente?token=PRUEBA_404` | `404` · `{"error":"Ruta no encontrada: GET /api/ruta-inexistente"}`; la respuesta no contiene el token |
+| Logs de runtime (Vercel) de esa petición | `url: "/api/ruta-inexistente?token=[Redacted]"`, `query: {"token":"[Redacted]"}`; el valor `PRUEBA_404` **no aparece** en los logs |
+| CORS con `Origin: https://whatsapp-automation-peach.vercel.app` | `Access-Control-Allow-Origin: https://whatsapp-automation-peach.vercel.app` |
+| CORS con `Origin: https://evil.example` | Sin cabecera `Access-Control-Allow-Origin` |
+| Rutas protegidas sin token (`GET /api/customers/count`, `GET /api/customers?limit=1&search=…`, `POST /api/campaigns/audience-count`, `POST /api/products/import`, `GET /api/campaigns`) | `401 {"error":"Autenticacion requerida"}` en todas → rutas desplegadas y protegidas (si no existieran darían 404) |
+| Token inválido en ruta protegida | `401 {"error":"Token invalido o expirado"}` |
+| Login con credenciales inválidas | `401 {"error":"Credenciales invalidas"}` |
+| `GET /index.html.bak` | `404` (archivo eliminado y no servido) |
+| Frontend servido (`/js/app.js`, `/js/pro.js`, `/index.html`) | Contiene `AbortController`, `loadCustomers(options)`, `/api/products/import`, `/api/campaigns/audience-count`, `cp-list-more` y `cust-pager` → build nuevo activo |
+| Datos en BD tras la migración | 16 en cola, 3 clientes, 230 productos, 0 campañas (sin cambios) |
+
+**Límites de la verificación (honestidad):**
+
+- No se pudo probar con **token de sesión válido** contra producción porque los valores cifrados de Vercel (`ADMIN_EMAIL`, `ADMIN_PASSWORD`, `JWT_SECRET`, etc.) no son recuperables por CLI y no había credenciales locales; no se creó ni modificó ningún usuario admin para probar. El comportamiento autenticado de los endpoints nuevos está cubierto por las 92 pruebas Jest y los 256 checks, y las rutas se confirmaron desplegadas por el `401` (no `404`).
+- No se provocó un `429` real en producción para no bloquear la IP propia; su handler JSON está cubierto por check estático y por el comportamiento de `express-rate-limit`.
+- **WhatsApp sigue desconectado** (`DISCONNECTED`, `state=close`). Para reanudar envíos, el administrador debe abrir el panel, generar/escanear el QR (o reconectar la instancia) y, cuando el estado sea `CONNECTED`, reanudar la cola si está pausada. No se envió ningún mensaje durante la verificación.
 
 ---
 
