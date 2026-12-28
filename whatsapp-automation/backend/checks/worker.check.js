@@ -82,7 +82,10 @@ function makeWorld(extra = {}) {
   });
   inject('models/message.model.js', { create: async () => { rec('messageCreate'); return { id: 1 }; } });
   inject('models/conversation.model.js', {
-    findOrCreateOpenByCustomer: async () => ({ id: 10 }),
+    findOrCreateOpenByCustomer: async (customerId, sessionId) => {
+      w.lastConversationArgs = { customerId, sessionId };
+      return { id: 10 };
+    },
     touchLastMessage: async () => rec('touchLastMessage'),
   });
   inject('models/communicationPreference.model.js', { findByCustomer: async () => ({ opted_out: w.optedOut }) });
@@ -125,6 +128,12 @@ function makeWorld(extra = {}) {
     checkConnection: async () => w.connection,
     sendTextMessage: async (...a) => { rec('send'); return w.send(...a); },
   });
+  inject('services/whatsappSession.service.js', {
+    ensureActiveSession: async () => {
+      rec('sessionEnsure');
+      return w.session === undefined ? { id: 77 } : w.session;
+    },
+  });
   return w;
 }
 
@@ -147,6 +156,7 @@ describe('Worker de envio', () => {
     assert.equal(world.count('requeueStale'), 1);
     assert.equal(world.count('purge'), 1);
     assert.equal(world.count('lockRelease'), 1);
+    assert.deepEqual(world.lastConversationArgs, { customerId: 1, sessionId: 77 });
     assert.equal(world.queue.every((i) => i.status === 'SENT'), true);
     assert.ok(world.settings.worker_last_send_at, 'debe registrar el ultimo envio');
     assert.equal(world.count('slotAcquire'), world.count('slotRelease'), 'todo cupo tomado se libera');
@@ -215,6 +225,18 @@ describe('Worker de envio', () => {
     assert.equal(world.count('decrement'), 0);
     assert.equal(world.count('slotAcquire'), 0, 'no toma el semaforo de concurrencia');
     assert.equal(world.count('slotRelease'), 0);
+    assert.equal(world.queue.every((i) => i.status === 'PENDING'), true);
+  });
+
+  test('sin sesion de WhatsApp activa: no envia, no reclama ni consume limites', async () => {
+    const { world, worker } = fresh({}, { session: null });
+    world.queue = [item(1), item(2)];
+    const r = await worker.tick({ budgetMs: 45000 });
+    assert.equal(r.sent, 0);
+    assert.equal(world.count('send'), 0);
+    assert.equal(world.count('markProcessing'), 0);
+    assert.equal(world.count('increment'), 0, 'no quema cupos minuto/hora/dia');
+    assert.equal(world.count('slotAcquire'), 0, 'no toma el semaforo de concurrencia');
     assert.equal(world.queue.every((i) => i.status === 'PENDING'), true);
   });
 

@@ -2,6 +2,7 @@
 
 const conversationModel = require('../models/conversation.model');
 const attentionModeService = require('../services/attentionMode.service');
+const whatsappSessionService = require('../services/whatsappSession.service');
 
 // OPEN/PENDING/CLOSED son estados de ciclo de vida de la conversacion.
 // HUMAN/OPEN se aceptan como alias historico del modo de atencion del cliente
@@ -13,11 +14,19 @@ async function list(req, res, next) {
     const limit = Math.min(parseInt(req.query.limit, 10) || 50, 200);
     const offset = parseInt(req.query.offset, 10) || 0;
     const status = req.query.status || null;
-    // Vista "chat": para el chat en vivo del panel, con nombre del cliente
-    // y vista previa del ultimo mensaje.
-    const conversations = req.query.view === 'chat'
-      ? await conversationModel.listForChat({ limit, offset })
-      : await conversationModel.list({ status, limit, offset });
+    // Vista "chat": bandeja en vivo del panel. Solo muestra conversaciones de
+    // la sesion de WhatsApp activa (vinculada y conectada en este momento);
+    // sin sesion no devuelve nada. El registro historico (sin view=chat)
+    // sigue intacto y conserva todas las conversaciones anteriores.
+    let conversations;
+    if (req.query.view === 'chat') {
+      const session = await whatsappSessionService.getLiveSession();
+      conversations = session
+        ? await conversationModel.listForChat({ limit, offset, sessionId: session.id })
+        : [];
+    } else {
+      conversations = await conversationModel.list({ status, limit, offset });
+    }
     res.json(conversations);
   } catch (err) {
     next(err);

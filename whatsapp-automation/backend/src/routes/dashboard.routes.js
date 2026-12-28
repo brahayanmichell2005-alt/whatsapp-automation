@@ -6,6 +6,7 @@ const express = require('express');
 const router = express.Router();
 const database = require('../config/database');
 const evolutionService = require('../services/evolution.service');
+const whatsappSessionService = require('../services/whatsappSession.service');
 const logModel = require('../models/automationLog.model');
 const { pool } = require('../config/database');
 const { requireAuth } = require('../middleware/requireAuth');
@@ -16,12 +17,26 @@ router.get('/health', async (req, res) => {
     evolutionService.checkConnection(),
   ]);
 
+  // Mantiene sincronizada la sesion de WhatsApp con el estado real: crea la
+  // sesion al conectar, la cierra al desconectar y expone la cuenta activa.
+  let synced = null;
+  if (databaseOk) {
+    try {
+      synced = await whatsappSessionService.syncConnection(evolutionStatus);
+    } catch (err) {
+      synced = null;
+    }
+  }
+
   const status = {
     backend: 'UP',
     database: databaseOk ? 'UP' : 'DOWN',
     whatsapp: evolutionStatus.status,
     whatsapp_reason: evolutionStatus.reason || null,
     whatsapp_code: evolutionStatus.code || null,
+    whatsapp_session_active: Boolean(synced && synced.session_id),
+    whatsapp_session_id: (synced && synced.session_id) || null,
+    whatsapp_account: (synced && synced.account) || null,
     timestamp: new Date().toISOString(),
   };
 

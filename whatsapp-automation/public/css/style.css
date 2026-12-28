@@ -827,6 +827,7 @@ select option { background: var(--surface); color: var(--text); }
 .chat-conn { font-size: 0.7rem; font-family: var(--mono); color: var(--muted); white-space: nowrap; }
 .chat-conn.ok { color: var(--emerald); }
 .chat-conn.warn { color: var(--amber); }
+.chat-account { font-size: 0.72rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
 
 .chat-layout {
   display: grid;
@@ -1747,6 +1748,7 @@ html:not(.dark) .views .chat-row.out .bubble,
 .views #chat-header { color: #000000 !important; }
 .views .chat-sub { color: #1c1c1c !important; }
 .views .chat-conn,
+.views .chat-account,
 .views .chat-empty { color: #1c1c1c !important; }
 .views .chat-item-name { color: #000000 !important; }
 .views .chat-item-preview,

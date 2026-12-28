@@ -158,11 +158,19 @@ async function fetchHealth() {
     const data = await res.json();
     updateBadge('backend', data.backend === 'UP');
     updateBadge('database', data.database === 'UP');
-    updateWhatsappBadge(data.whatsapp);
+    updateWhatsappBadge({
+      status: data.whatsapp,
+      connected: data.whatsapp === 'CONNECTED' && data.whatsapp_session_active !== false,
+      session_active: data.whatsapp_session_active,
+      session_id: data.whatsapp_session_id || null,
+      account: data.whatsapp_account || null,
+    });
   } catch (err) {
     updateBadge('backend', false);
     updateBadge('database', false);
-    updateWhatsappBadge('ERROR');
+    // Fallo de red/health: no borra el chat por si es un corte pasajero; el
+    // proximo health (10 s) reconcilia con el estado real.
+    updateWhatsappBadge({ status: 'ERROR', preserveChat: true });
   }
 }
 
@@ -178,13 +186,75 @@ async function ensureWebhookOnce() {
   }
 }
 
-function updateWhatsappBadge(rawStatus) {
+// Estado de WhatsApp compartido por el panel: badge, cuenta vinculada y el
+// Chat en Vivo (que solo muestra datos de una sesion realmente conectada).
+let waStatus = 'DISCONNECTED';
+let waConnected = false;
+let waEverConnected = false; // la UI del chat puede tener datos de una sesion
+let waSessionId = null;
+let waAccount = null;
+
+function normalizeWhatsappStatus(value) {
+  const raw = String(value || '').toUpperCase();
+  return ['CONNECTED', 'DISCONNECTED', 'CONNECTING', 'ERROR'].includes(raw) ? raw : 'ERROR';
+}
+
+function whatsappAccountLabel(account) {
+  if (!account || typeof account !== 'object') return '';
+  const phone = String(account.phone || '').trim();
+  const name = String(account.profile_name || account.profileName || '').trim();
+  if (name && phone) return `${name} · +${phone}`;
+  if (phone) return `+${phone}`;
+  return name;
+}
+
+function updateChatConnUi() {
+  const conn = document.getElementById('chat-conn');
+  if (!conn) return;
+  if (waConnected) {
+    conn.textContent = '● CONECTADO';
+    conn.className = 'chat-conn ok';
+  } else if (waStatus === 'CONNECTING') {
+    conn.textContent = '● CONECTANDO';
+    conn.className = 'chat-conn';
+  } else {
+    conn.textContent = '● DESCONECTADO';
+    conn.className = 'chat-conn warn';
+  }
+  const chatAccount = document.getElementById('chat-account');
+  if (chatAccount) {
+    const label = whatsappAccountLabel(waAccount);
+    chatAccount.textContent = waConnected && label ? `📱 ${label}` : '';
+  }
+}
+
+// Acepta un string ('CONNECTED', ...) o un objeto { status, account,
+// connected, session_id, session_active }. Mantiene #status-whatsapp con la
+// etiqueta exacta CONECTADO porque pro.js la lee para el boton primario.
+function updateWhatsappBadge(rawStatusOrObj) {
   const el = document.getElementById('status-whatsapp');
   if (!el) return;
+  const info = rawStatusOrObj && typeof rawStatusOrObj === 'object'
+    ? rawStatusOrObj
+    : { status: rawStatusOrObj };
+  const rawStatus = normalizeWhatsappStatus(
+    info.status || (info.connected === true ? 'CONNECTED' : 'DISCONNECTED')
+  );
   const labels = { CONNECTED: 'CONECTADO', DISCONNECTED: 'DESVINCULADO', CONNECTING: 'CONECTANDO', ERROR: 'ERROR' };
   el.textContent = labels[rawStatus] || 'ERROR';
   el.classList.remove('up', 'down');
   el.classList.add(rawStatus === 'CONNECTED' ? 'up' : 'down');
+
+  // Cuenta vinculada (telefono/nombre de perfil) en el sistema y en el chat.
+  if (info.account !== undefined) waAccount = info.account || null;
+  const accountText = whatsappAccountLabel(waAccount);
+  const phoneNote = document.getElementById('wa-phone-note');
+  if (phoneNote) {
+    phoneNote.textContent = rawStatus === 'CONNECTED'
+      ? (accountText ? `Sesión activa · ${accountText}` : 'Sesión activa')
+      : rawStatus === 'CONNECTING' ? 'Conectando…' : 'Sin sesión activa';
+  }
+
   // Sincroniza el bloque de conexion del sidebar Pro Suite y el topbar
   const conn = document.getElementById('sb-conn');
   const connDot = document.getElementById('sb-conn-dot');
@@ -207,7 +277,44 @@ function updateWhatsappBadge(rawStatus) {
   }
   const dc = document.getElementById('btn-disconnect');
   if (dc) dc.hidden = rawStatus !== 'CONNECTED';
-  if (rawStatus === 'CONNECTED') ensureWebhookOnce();
+
+  // El chat en vivo solo se habilita con conexion real Y sesion activa.
+  const isConnected = rawStatus === 'CONNECTED' && info.connected !== false && info.session_active !== false;
+  const wasConnected = waConnected;
+  const previousSessionId = waSessionId;
+  waStatus = rawStatus;
+  waConnected = isConnected;
+  const nextSessionId = info.session_id !== undefined && info.session_id !== null && info.session_id !== ''
+    ? String(info.session_id)
+    : null;
+
+  if (isConnected) {
+    waEverConnected = true;
+    if (!wasConnected) {
+      waSessionId = nextSessionId;
+      ensureWebhookOnce();
+      onWhatsappConnected();
+    } else if (nextSessionId && previousSessionId && nextSessionId !== previousSessionId) {
+      // Cambio de cuenta/sesion en el proveedor: no se mezclan los chats.
+      waSessionId = nextSessionId;
+      resetChatForDisconnected();
+      onWhatsappConnected();
+      ensureWebhookOnce();
+    } else {
+      if (nextSessionId) waSessionId = nextSessionId;
+      ensureWebhookOnce();
+    }
+  } else {
+    waSessionId = null;
+    const shouldReset = rawStatus !== 'CONNECTING'
+      && !info.preserveChat
+      && (wasConnected || waEverConnected);
+    if (shouldReset) {
+      waEverConnected = false;
+      resetChatForDisconnected();
+    }
+  }
+  updateChatConnUi();
 }
 
 // PostgreSQL devuelve fechas ISO (2026-09-19T14:30:00.000Z): se muestran en hora local.
@@ -262,7 +369,9 @@ function startWaPolling() {
     try {
       const res = await fetch(`${API_BASE}/api/instance/status`);
       const data = await res.json();
-      updateWhatsappBadge(data.status);
+      // data incluye status, connected, session_id y account: al pasar a
+      // CONNECTED se recargan los chats de la cuenta recien vinculada.
+      updateWhatsappBadge(data);
       if (data.status === 'CONNECTED') {
         stopWaPolling();
         setWaMessage('WhatsApp conectado');
@@ -288,8 +397,10 @@ async function connectWhatsapp() {
   try {
     const data = await apiFetch(path);
     if (data.status === 'CONNECTED') {
+      // El backend devuelve la sesion/cuenta vinculada: updateWhatsappBadge
+      // dispara la carga de chats y habilita el compositor al conectar.
+      updateWhatsappBadge(data);
       setWaMessage('WhatsApp conectado');
-      updateWhatsappBadge('CONNECTED');
       return;
     }
     if (data.pairingCode) {
@@ -309,10 +420,9 @@ async function connectWhatsapp() {
       setWaMessage('Evolution API aun esta preparando la sesion. Espera unos segundos y vuelve a pulsar el boton.');
     }
   } catch (err) {
-    updateWhatsappBadge('ERROR');
+    updateWhatsappBadge({ status: 'ERROR', preserveChat: true });
     setWaMessage(`No se pudo conectar: ${err.message}`);
   } finally {
-    
     btnQr.disabled = false;
   }
 }
@@ -320,13 +430,33 @@ async function connectWhatsapp() {
 async function disconnectWhatsapp() {
   if (!window.confirm('Desconectar WhatsApp de este panel?')) return;
   stopWaPolling();
+  let errorMsg = null;
+  let providerWarning = null;
   try {
-    await apiFetch('/api/instance/logout', { method: 'POST' });
-    setWaMessage('WhatsApp desconectado.');
+    const result = await apiFetch('/api/instance/logout', { method: 'POST' });
+    if (result && Array.isArray(result.errors) && result.errors.length) {
+      providerWarning = result.errors.map((e) => (e && (e.step || e.message)) || 'error').join(', ');
+    }
   } catch (err) {
-    setWaMessage(`No se pudo desconectar: ${err.message}`);
+    errorMsg = err.message || 'error desconocido';
+  } finally {
+    // Pase lo que pase con el proveedor, la interfaz se limpia SIEMPRE:
+    // se ocultan chats/mensajes de la sesion cerrada y se vuelve al estado QR.
+    stopWaPolling();
+    waConnected = false;
+    waEverConnected = false;
+    waSessionId = null;
+    waAccount = null;
+    resetChatForDisconnected();
+    if (errorMsg) {
+      setWaMessage(`No se pudo confirmar la desconexión en WhatsApp (${errorMsg}). La sesión local se cerró; revisa el estado antes de reconectar.`);
+    } else if (providerWarning) {
+      setWaMessage(`WhatsApp desconectado con advertencias del proveedor (${providerWarning}).`);
+    } else {
+      setWaMessage('WhatsApp desconectado. La sesión se cerró y los chats activos se ocultaron; el historial queda en la pestaña Conversaciones.');
+    }
+    fetchHealth();
   }
-  fetchHealth();
 }
 
 
@@ -837,7 +967,7 @@ function chatBubbleHtml(m) {
 
 // Actualiza los ticks sin recargar el historial (el poll los pide aparte).
 async function refreshChatStatuses() {
-  if (!chatState.conversationId) return;
+  if (!waConnected || !chatState.conversationId) return;
   try {
     const rows = await apiFetch(`/api/messages/statuses?conversation_id=${chatState.conversationId}`);
     (rows || []).forEach((row) => {
@@ -887,15 +1017,88 @@ function applyAttentionModeOverrides(conversations, seqAtStart) {
   });
 }
 
+// Habilita/deshabilita el compositor y las acciones del chat segun la sesion.
+function setChatComposerEnabled(enabled) {
+  const ids = ['chat-input', 'btn-attach', 'btn-call', 'btn-video-call', 'btn-suggest', 'btn-summary', 'btn-pin', 'chat-stage', 'chat-mode'];
+  ids.forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !enabled;
+  });
+  const submit = document.querySelector('#chat-form button[type="submit"]');
+  if (submit) submit.disabled = !enabled;
+}
+
+// Limpia TODO el estado y la interfaz del Chat en Vivo al desconectar (o al
+// cambiar de cuenta). No toca el CRM, los clientes ni el historial permanente:
+// solo oculta las conversaciones de la sesion cerrada.
+function resetChatForDisconnected() {
+  stopWaPolling();
+  chatState.conversations = [];
+  chatState.conversationId = null;
+  chatState.sinceId = 0;
+  chatState.unread = {};
+  chatState.lastSeenAt = {};
+  chatState.modeOverrides = {};
+  chatState.sending = false;
+  chatState.filter = '';
+  chatState.listRequestId += 1;
+  const search = document.getElementById('chat-search');
+  if (search) search.value = '';
+  const listEl = document.getElementById('chat-list');
+  if (listEl) {
+    listEl.innerHTML = '<p class="chat-empty">Sin sesión de WhatsApp activa. Escanea el código QR en la pestaña <strong>Estado</strong> para ver tus chats.</p>';
+  }
+  const messages = document.getElementById('chat-messages');
+  if (messages) messages.innerHTML = '<p class="chat-empty">Conecta WhatsApp para ver tus chats activos.</p>';
+  const header = document.getElementById('chat-header');
+  if (header) header.textContent = 'Sin sesión de WhatsApp';
+  const sub = document.getElementById('chat-sub');
+  if (sub) sub.textContent = '';
+  const ai = document.getElementById('chat-ai');
+  if (ai) {
+    ai.hidden = true;
+    ai.innerHTML = '';
+  }
+  const ctx = document.getElementById('chat-context-body');
+  if (ctx) ctx.innerHTML = '<p class="chat-empty">Elige una conversacion.</p>';
+  const crm = document.getElementById('chat-crm-card');
+  if (crm) crm.innerHTML = '<p class="chat-empty">Elige una conversacion.</p>';
+  crmCustomerId = null;
+  const stage = document.getElementById('chat-stage');
+  if (stage) stage.value = 'NUEVO';
+  const mode = document.getElementById('chat-mode');
+  if (mode) mode.value = 'AUTO';
+  updateUnreadBadge();
+  setChatComposerEnabled(false);
+  setWaMessage('Sin sesión de WhatsApp. Pulsa "Generar código QR" y escanea desde WhatsApp > Dispositivos vinculados.');
+}
+
+// Transicion a CONECTADO: recarga los chats de la cuenta vinculada y
+// habilita el compositor. Los chats de sesiones anteriores ya se limpiaron.
+function onWhatsappConnected() {
+  setChatComposerEnabled(true);
+  setWaMessage('WhatsApp conectado');
+  loadChatList();
+  const tab = document.getElementById('tab-chat');
+  if (tab && !tab.classList.contains('hidden')) loadQuickReplies();
+}
+
 async function loadChatList() {
   const listEl = document.getElementById('chat-list');
   if (!listEl) return;
+  if (!waConnected) {
+    // Sin sesion conectada no se consulta la lista: evita recuperar chats
+    // de una sesion cerrada si una peticion vieja llega tarde.
+    chatState.listRequestId += 1;
+    return;
+  }
   const requestId = ++chatState.listRequestId;
   const seqAtStart = chatState.modeSeq;
   try {
     const conversations = await apiFetch('/api/conversations?view=chat&limit=50');
-    // Descarta respuestas viejas si ya se pidio otra lista despues.
-    if (requestId !== chatState.listRequestId) return;
+    // Descarta respuestas viejas si ya se pidio otra lista despues (o si la
+    // sesion se desconecto mientras la peticion estaba en vuelo).
+    if (requestId !== chatState.listRequestId || !waConnected) return;
     chatState.conversations = applyAttentionModeOverrides(conversations || [], seqAtStart);
     const filtro = chatState.filter.trim().toLowerCase();
     const visibles = chatState.conversations.filter((c) => {
@@ -943,6 +1146,7 @@ async function loadChatList() {
     updateUnreadBadge();
     syncChatMode();
   } catch (err) {
+    if (!waConnected) return;
     listEl.innerHTML = `<p class="chat-empty">Error: ${esc(err.message)}</p>`;
   }
 }
@@ -975,6 +1179,7 @@ function updateChatModeBadges() {
 }
 
 async function openChat(conversationId) {
+  if (!waConnected) return;
   chatState.conversationId = conversationId;
   chatState.sinceId = 0; // recarga completa del historial
   delete chatState.unread[conversationId];
@@ -992,7 +1197,7 @@ async function openChat(conversationId) {
 }
 
 async function refreshChatMessages() {
-  if (!chatState.conversationId) return;
+  if (!waConnected || !chatState.conversationId) return;
   const container = document.getElementById('chat-messages');
   if (!container) return;
   try {
@@ -1126,7 +1331,7 @@ function bindBubbleActions(container) {
 }
 
 async function sendPanelMessage(text) {
-  if (!chatState.conversationId || chatState.sending) return;
+  if (!waConnected || !chatState.conversationId || chatState.sending) return;
   chatState.sending = true;
   const input = document.getElementById('chat-input');
   const btn = document.querySelector('#chat-form button[type="submit"]');
@@ -1156,9 +1361,9 @@ async function sendPanelMessage(text) {
     alert(`No se pudo enviar: ${err.message}`);
   } finally {
     chatState.sending = false;
-    input.disabled = false;
-    if (btn) btn.disabled = false;
-    input.focus();
+    input.disabled = !waConnected;
+    if (btn) btn.disabled = !waConnected;
+    if (waConnected) input.focus();
   }
 }
 
@@ -1877,7 +2082,8 @@ function bindChatExtras() {
 // Cargar el chat al abrir la pestaña, y refrescarlo mientras esté visible.
 document.querySelectorAll('.tab-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
-    if (btn.dataset.tab === 'tab-chat') {
+    // Al abrir la pestaña solo se consultan chats si hay una sesion conectada.
+    if (btn.dataset.tab === 'tab-chat' && waConnected) {
       loadChatList();
       loadQuickReplies();
     }
@@ -1887,18 +2093,15 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
 setInterval(() => {
   const tab = document.getElementById('tab-chat');
   if (!tab || tab.classList.contains('hidden')) return;
+  // Estado de conexion de WhatsApp reflejado en la barra del chat.
+  updateChatConnUi();
+  // Sin sesion activa no se consulta lista, mensajes ni ticks.
+  if (!waConnected) return;
   chatState.tick += 1;
   if (chatState.tick % 3 === 1) loadChatList();
   refreshChatMessages();
   // Ticks (enviado/entregado/leido): se actualizan sin recargar el historial.
   refreshChatStatuses();
-  // Estado de conexion de WhatsApp reflejado en la barra del chat.
-  const wa = document.getElementById('status-whatsapp');
-  const conn = document.getElementById('chat-conn');
-  if (wa && conn) {
-    conn.textContent = `● ${wa.textContent || '?'}`;
-    conn.className = `chat-conn ${/conectado/i.test(wa.textContent || '') ? 'ok' : 'warn'}`;
-  }
 }, 5000);
 
 // ---------------------------------------------------------------------

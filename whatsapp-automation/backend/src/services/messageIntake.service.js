@@ -22,6 +22,7 @@ const productModel = require('../models/product.model');
 const assistantService = require('./assistant.service');
 const mediaService = require('./media.service');
 const evolutionService = require('./evolution.service');
+const whatsappSessionService = require('./whatsappSession.service');
 const logger = require('../utils/logger');
 
 // Cada cuantos mensajes de una conversacion la IA resume y guarda la
@@ -56,6 +57,14 @@ async function handleInboundMessage(parsedEvent) {
     return { skipped: true, reason: 'empty_outbound_echo' };
   }
 
+  // El mensaje debe pertenecer a una sesion de WhatsApp vinculada y vigente.
+  // Si no hay sesion activa (p. ej. se desconecto) se descarta: no se crean
+  // clientes, conversaciones ni mensajes "fantasma" de una sesion cerrada.
+  const session = await whatsappSessionService.resolveSessionForIntake();
+  if (!session) {
+    return { skipped: true, reason: 'no_active_session' };
+  }
+
   // Evita registrar dos veces el mismo mensaje si Evolution API reenvia el evento.
   if (externalMessageId) {
     const existing = await messageModel.findByExternalId(externalMessageId);
@@ -73,7 +82,7 @@ async function handleInboundMessage(parsedEvent) {
   }
   const prefs = isOutboundEcho ? null : await prefsModel.ensureForCustomer(customer.id);
 
-  const conversation = await conversationModel.findOrCreateOpenByCustomer(customer.id);
+  const conversation = await conversationModel.findOrCreateOpenByCustomer(customer.id, session.id);
 
   // ---- Audios, imagenes y stickers: descifrar y entender antes de responder.
   // El descifrado ocurre UNA vez al llegar: el mismo buffer sirve para la

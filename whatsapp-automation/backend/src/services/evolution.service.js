@@ -4,6 +4,8 @@
 //   createInstance()    -> crea la instancia (si ya existe, lo tolera)
 //   getQrCode(opts)     -> QR o codigo de vinculacion (si opts.number); crea la instancia si falta
 //   logoutInstance()    -> cierra la sesion de WhatsApp
+//   deleteInstance()    -> elimina la instancia (credenciales/cache en Evolution)
+//   getAccountInfo()    -> datos de la cuenta vinculada (mejor esfuerzo)
 //   sendTextMessage()   -> { externalMessageId, raw }
 //   mapConnectionStatus(state)
 
@@ -421,6 +423,65 @@ async function logoutInstance() {
   }
 }
 
+// Elimina la instancia en Evolution API. Ademas de cerrar la sesion (logout),
+// esto descarta credenciales, chats/contactos en cache y la configuracion de
+// la instancia, de modo que una reconexion arranca limpia y no recupera nada
+// de la sesion anterior. Tolerante a instancia inexistente.
+async function deleteInstance() {
+  const baseURL = await requireConfig();
+  try {
+    const { data } = await client(baseURL).delete(`/instance/delete/${encodeURIComponent(instanceName())}`);
+    return data;
+  } catch (err) {
+    if (isInstanceMissing(err)) return { status: 'SUCCESS', message: 'La instancia no existe; nada que eliminar' };
+    throw serviceError('eliminar instancia', err, baseURL);
+  }
+}
+
+// Datos de la cuenta vinculada (telefono, nombre de perfil, JID). Mejor
+// esfuerzo: nunca lanza; si Evolution no responde o no trae datos devuelve {}.
+// Se usa para enriquecer la sesion activa, sin bloquear el estado/QR.
+function pickAccountFromInstance(data, wantedInstance) {
+  let list = [];
+  if (Array.isArray(data)) list = data;
+  else if (data && Array.isArray(data.instances)) list = data.instances;
+  else if (data && typeof data === 'object') list = [data];
+  if (!list.length) return {};
+  const nameOf = (it) => {
+    if (!it || typeof it !== 'object') return '';
+    return String(
+      it.name || it.instanceName || (it.instance && (it.instance.instanceName || it.instance.name)) || ''
+    ).trim();
+  };
+  const chosen = (wantedInstance && list.find((it) => nameOf(it) === wantedInstance)) || list[0];
+  if (!chosen || typeof chosen !== 'object') return {};
+  const instance = chosen.instance && typeof chosen.instance === 'object' ? chosen.instance : {};
+  const ownerRaw =
+    chosen.ownerJid || chosen.owner || chosen.wuid || instance.ownerJid || instance.owner || null;
+  const ownerJid = ownerRaw ? String(ownerRaw) : null;
+  const phoneRaw = chosen.number || chosen.phone || ownerJid || null;
+  const phone = phoneRaw ? digitsOnly(String(phoneRaw).split('@')[0]) || null : null;
+  const profileName =
+    String(chosen.profileName || chosen.pushName || instance.profileName || '').trim() || null;
+  const state =
+    chosen.connectionStatus || chosen.state || chosen.status ||
+    instance.state || instance.status || null;
+  return { ownerJid, phone, profileName, state };
+}
+
+async function getAccountInfo() {
+  try {
+    const baseURL = await requireConfig();
+    const { data } = await client(baseURL).get('/instance/fetchInstances', {
+      params: { instanceName: instanceName() },
+      timeout: 4000,
+    });
+    return pickAccountFromInstance(data, instanceName());
+  } catch (err) {
+    return {};
+  }
+}
+
 async function sendTextMessage(phone, text) {
   const baseURL = await requireConfig();
   const raw = String(phone || '').trim();
@@ -632,6 +693,8 @@ module.exports = {
   createInstance,
   getQrCode,
   logoutInstance,
+  deleteInstance,
+  getAccountInfo,
   setWebhook,
   sendTextMessage,
   sendMediaMessage,

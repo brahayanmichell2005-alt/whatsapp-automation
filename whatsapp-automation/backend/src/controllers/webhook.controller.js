@@ -7,6 +7,8 @@
 const eventParser = require('../utils/evolutionEventParser');
 const { validateWebhookPayload } = require('../validators/webhook.validator');
 const messageIntakeService = require('../services/messageIntake.service');
+const evolutionService = require('../services/evolution.service');
+const whatsappSessionService = require('../services/whatsappSession.service');
 const logModel = require('../models/automationLog.model');
 const logger = require('../utils/logger');
 
@@ -61,11 +63,31 @@ async function receiveWhatsappEvent(req, res) {
 
     if (event === 'connection.update') {
       const parsed = eventParser.parseConnectionUpdate(req.body);
+      // El estado cambio en el proveedor: la cache corta de conexion ya no
+      // refleja la realidad. Luego se sincroniza la sesion persistida.
+      if (typeof evolutionService.clearConnectionCache === 'function') {
+        evolutionService.clearConnectionCache();
+      }
+      let sessionInfo = null;
+      try {
+        sessionInfo = await whatsappSessionService.syncConnection({
+          status: evolutionService.mapConnectionStatus(parsed.state),
+          state: parsed.state,
+          ownerJid: parsed.ownerJid || parsed.wuid || parsed.owner || null,
+          profileName: parsed.profileName || parsed.pushName || null,
+        });
+      } catch (err) {
+        logger.warn({ err: err.message, state: parsed.state }, 'No se pudo sincronizar la sesion de WhatsApp');
+      }
       await logModel.record({
         eventType: 'connection_update',
         level: 'INFO',
         message: `Estado de conexion de WhatsApp: ${parsed.state || 'desconocido'}`,
-        metadata: parsed,
+        metadata: {
+          ...parsed,
+          session_id: sessionInfo ? sessionInfo.session_id : null,
+          session_status: sessionInfo ? sessionInfo.status : null,
+        },
       });
       return res.status(200).json({ received: true, processed: true, event });
     }

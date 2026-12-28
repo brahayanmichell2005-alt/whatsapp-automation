@@ -3,13 +3,17 @@
 // CONECTANDO/ERROR y permita generar el QR de vinculacion.
 
 const evolutionService = require('../services/evolution.service');
+const whatsappSessionService = require('../services/whatsappSession.service');
 const logModel = require('../models/automationLog.model');
 const logger = require('../utils/logger');
 
 async function getStatus(req, res, next) {
   try {
     const status = await evolutionService.checkConnection();
-    res.json(status);
+    // Refleja el estado real en la sesion persistida y devuelve cuenta/sesion
+    // activa para que el panel sepa que chats puede mostrar.
+    const synced = await whatsappSessionService.syncConnection(status);
+    res.json(synced);
   } catch (err) {
     next(err);
   }
@@ -47,7 +51,14 @@ async function getQrCode(req, res, next) {
           .json({ error: 'Numero invalido: usa solo digitos con codigo de pais (8 a 15 digitos)' });
       }
     }
-    const data = await evolutionService.getQrCode({ number });
+    let data = await evolutionService.getQrCode({ number });
+    // Si Evolution ya reporta la sesion conectada, se registra/actualiza la
+    // sesion activa y se devuelve la cuenta para que el panel cargue los chats.
+    if (data && data.status === 'CONNECTED') {
+      data = await whatsappSessionService.syncConnection({ ...data, status: 'CONNECTED' });
+    } else if (data && data.status === 'DISCONNECTED') {
+      data = await whatsappSessionService.syncConnection({ ...data, status: 'DISCONNECTED' });
+    }
     res.json(data);
   } catch (err) {
     next(err);
@@ -56,14 +67,30 @@ async function getQrCode(req, res, next) {
 
 async function logout(req, res, next) {
   try {
-    const data = await evolutionService.logoutInstance();
+    // Cierra la sesion real en Evolution (logout + delete de instancia) y
+    // desactiva la sesion local. Las conversaciones historicas no se borran.
+    const result = await whatsappSessionService.disconnect();
     await logModel.record({
       eventType: 'instance_logout',
-      level: 'INFO',
+      level: result.errors && result.errors.length ? 'WARN' : 'INFO',
       message: 'Sesion de WhatsApp cerrada manualmente desde el panel',
+      metadata: {
+        instance_deleted: result.instance_deleted || null,
+        sessions_closed: result.sessions_closed || 0,
+        errors: result.errors || [],
+      },
     });
-    res.json(data);
+    res.json(result);
   } catch (err) {
+    logger.error({ err: err.message }, 'Error cerrando la sesion de WhatsApp');
+    await logModel
+      .record({
+        eventType: 'instance_logout_error',
+        level: 'ERROR',
+        message: `Error cerrando la sesion de WhatsApp: ${err.message}`,
+        metadata: { code: err.code || null, errors: err.errors || [] },
+      })
+      .catch(() => {});
     next(err);
   }
 }

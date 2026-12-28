@@ -21,6 +21,7 @@ jest.mock('../src/services/funnelStage.service');
 jest.mock('../src/services/evolution.service', () => ({
   findContactName: jest.fn(),
 }));
+jest.mock('../src/services/whatsappSession.service');
 
 const customerModel = require('../src/models/customer.model');
 const conversationModel = require('../src/models/conversation.model');
@@ -36,11 +37,13 @@ const productModel = require('../src/models/product.model');
 const mediaService = require('../src/services/media.service');
 const funnelStageService = require('../src/services/funnelStage.service');
 const evolutionService = require('../src/services/evolution.service');
+const whatsappSessionService = require('../src/services/whatsappSession.service');
 const rulesService = require('../src/services/rules.service');
 const { handleInboundMessage } = require('../src/services/messageIntake.service');
 
 const CUSTOMER = { id: 1, phone: '51999000111', name: 'Cliente Prueba' };
-const CONVERSATION = { id: 10, customer_id: 1, status: 'OPEN' };
+const SESSION = { id: 55, status: 'CONNECTED' };
+const CONVERSATION = { id: 10, customer_id: 1, session_id: SESSION.id, status: 'OPEN' };
 const MESSAGE = { id: 100, conversation_id: 10, customer_id: 1 };
 
 // isUsableName es una funcion pura del modelo (no toca la base): se usa la
@@ -77,6 +80,7 @@ beforeEach(() => {
   mediaService.decryptMedia.mockResolvedValue(null);
   funnelStageService.advanceFromMessage.mockResolvedValue();
   evolutionService.findContactName.mockResolvedValue(null);
+  whatsappSessionService.resolveSessionForIntake.mockResolvedValue(SESSION);
 });
 
 describe('messageIntake.service - handleInboundMessage', () => {
@@ -133,6 +137,23 @@ describe('messageIntake.service - handleInboundMessage', () => {
     expect(result.reason).toBe('missing_phone');
   });
 
+  test('sin sesion de WhatsApp activa descarta el mensaje sin crear cliente ni conversacion', async () => {
+    whatsappSessionService.resolveSessionForIntake.mockResolvedValueOnce(null);
+    const result = await handleInboundMessage({
+      isGroup: false,
+      fromMe: false,
+      phone: '51999000111',
+      externalMessageId: 'NOSESSION-1',
+      messageType: 'TEXT',
+      content: 'Hola',
+    });
+    expect(result).toEqual({ skipped: true, reason: 'no_active_session' });
+    expect(customerModel.findOrCreateByPhone).not.toHaveBeenCalled();
+    expect(conversationModel.findOrCreateOpenByCustomer).not.toHaveBeenCalled();
+    expect(messageModel.create).not.toHaveBeenCalled();
+    expect(queueModel.enqueue).not.toHaveBeenCalled();
+  });
+
   test('evita procesar dos veces el mismo external_message_id', async () => {
     messageModel.findByExternalId.mockResolvedValueOnce({ id: 999 });
     const result = await handleInboundMessage({
@@ -164,7 +185,7 @@ describe('messageIntake.service - handleInboundMessage', () => {
       'Cliente Prueba',
       null
     );
-    expect(conversationModel.findOrCreateOpenByCustomer).toHaveBeenCalledWith(CUSTOMER.id);
+    expect(conversationModel.findOrCreateOpenByCustomer).toHaveBeenCalledWith(CUSTOMER.id, SESSION.id);
     expect(messageModel.create).toHaveBeenCalledWith(
       expect.objectContaining({ direction: 'INBOUND', customerId: CUSTOMER.id })
     );

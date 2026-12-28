@@ -85,15 +85,25 @@ const CASES = {
     updateAiProfile: [[1, 'Perfil de prueba']],
     getAiProfile: [[1]],
   },
+  'models/whatsappSession.model.js': {
+    findActive: [[]],
+    findById: [[1]],
+    createActive: [
+      [{ instanceName: 'wa', accountKey: 'phone:51999000111', ownerJid: '51999000111@s.whatsapp.net', phone: '51999000111', profileName: 'Ana' }],
+      [],
+    ],
+    updateMetadata: [[1, { accountKey: null, ownerJid: null, phone: '51999000111', profileName: 'Ana' }], [1, {}]],
+    deactivateActive: [[]],
+  },
   'models/conversation.model.js': {
     findById: [[1]],
-    findOpenByCustomer: [[1]],
-    create: [[1]],
-    findOrCreateOpenByCustomer: [[1]],
+    findOpenByCustomer: [[1], [1, 7]],
+    create: [[1], [1, 7]],
+    findOrCreateOpenByCustomer: [[1], [1, 7]],
     touchLastMessage: [[1]],
     updateStatus: [[1, 'CLOSED'], [1, 'HUMAN', { assignedTo: 3 }], [1, 'OPEN', { assignedTo: null }]],
     list: [[{ status: 'OPEN', limit: 5, offset: 0 }], [{ limit: 5, offset: 0 }]],
-    listForChat: [[{ limit: 5, offset: 0 }], [undefined]],
+    listForChat: [[{ limit: 5, offset: 0, sessionId: 7 }], [{ sessionId: 7 }]],
   },
   'models/message.model.js': {
     findById: [[1]],
@@ -295,6 +305,54 @@ describe('Comportamiento de los modelos', () => {
     const row = await load('models/customer.model.js').findOrCreateByPhone('519');
     assert.equal(row.id, 5);
     assert.match(fakePg.calls[1].text, /ON CONFLICT \(phone\) DO NOTHING/);
+  });
+
+  test('conversation: cada sesion tiene sus propias conversaciones y sin sesion no lista nada', async () => {
+    const conv = load('models/conversation.model.js');
+    fakePg.handler = async (text) => {
+      if (/SELECT \* FROM conversations/.test(text)) return { rows: [], rowCount: 0 };
+      return { rows: [{ id: 55, customer_id: 7, session_id: 12 }], rowCount: 1 };
+    };
+    const created = await conv.findOrCreateOpenByCustomer(7, 12);
+    assert.equal(created.id, 55);
+    assert.match(fakePg.calls[0].text, /session_id IS NOT DISTINCT FROM \$2/);
+    assert.deepEqual(fakePg.calls[0].params, [7, 12]);
+    assert.match(fakePg.calls[1].text, /INSERT INTO conversations \(customer_id, session_id, status\)/);
+    assert.deepEqual(fakePg.calls[1].params, [7, 12]);
+
+    fakePg.reset();
+    fakePg.handler = async () => ({ rows: [{ id: 1, session_id: 12 }], rowCount: 1 });
+    const rows = await conv.listForChat({ limit: 5, offset: 0, sessionId: 12 });
+    assert.equal(rows.length, 1);
+    assert.match(fakePg.calls[0].text, /WHERE conv\.session_id = \$3/);
+    assert.deepEqual(fakePg.calls[0].params, [5, 0, 12]);
+
+    fakePg.reset();
+    assert.deepEqual(await conv.listForChat({ limit: 5, offset: 0 }), []);
+    assert.deepEqual(await conv.listForChat({}), []);
+    assert.equal(fakePg.calls.length, 0, 'sin sesion no debe consultar la base');
+  });
+
+  test('whatsappSession.createActive tolera carrera y devuelve la sesion activa existente', async () => {
+    const model = load('models/whatsappSession.model.js');
+    fakePg.reset();
+    fakePg.handler = async (text) => {
+      if (/INSERT INTO whatsapp_sessions/.test(text)) return { rows: [], rowCount: 0 };
+      return { rows: [{ id: 9, status: 'CONNECTED' }], rowCount: 1 };
+    };
+    const row = await model.createActive({ instanceName: 'wa', accountKey: 'phone:519' });
+    assert.equal(row.id, 9);
+    assert.match(fakePg.calls[0].text, /ON CONFLICT DO NOTHING/);
+    assert.match(fakePg.calls[1].text, /FROM whatsapp_sessions\s+WHERE status = 'CONNECTED'/);
+  });
+
+  test('whatsappSession.deactivateActive informa cuantas sesiones cerro', async () => {
+    const model = load('models/whatsappSession.model.js');
+    fakePg.handler = async () => ({ rows: [{ id: 1 }], rowCount: 1 });
+    assert.equal(await model.deactivateActive(), 1);
+    assert.match(fakePg.calls[0].text, /SET status = 'DISCONNECTED', disconnected_at = NOW\(\)/);
+    fakePg.handler = async () => ({ rows: [] });
+    assert.equal(await model.deactivateActive(), 0);
   });
 
   test('las listas con fechas anulables usan NULLS LAST (como MySQL)', async () => {

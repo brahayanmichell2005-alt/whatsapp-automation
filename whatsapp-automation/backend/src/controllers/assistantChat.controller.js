@@ -24,6 +24,7 @@ const queueModel = require('../models/messageQueue.model');
 const conversationModel = require('../models/conversation.model');
 const messageModel = require('../models/message.model');
 const evolutionService = require('../services/evolution.service');
+const whatsappSessionService = require('../services/whatsappSession.service');
 const mediaService = require('../services/media.service');
 const logModel = require('../models/automationLog.model');
 const logger = require('../utils/logger');
@@ -199,10 +200,16 @@ async function chat(req, res, next) {
       if (connection.status !== 'CONNECTED') {
         return res.status(503).json({ error: 'WhatsApp no esta conectado. Conecta la instancia en la pestana Estado.' });
       }
+      // El envio confirmado pertenece a la sesion de WhatsApp activa; sin
+      // sesion no se envia ni se escribe en conversaciones de sesiones cerradas.
+      const session = await whatsappSessionService.ensureActiveSession({});
+      if (!session || !session.id) {
+        return res.status(503).json({ error: 'WhatsApp no esta conectado. Conecta la instancia en la pestana Estado.' });
+      }
       const customer = await customerModel.findOrCreateByPhone(telefono, null, null);
       const recipient = customer.remote_jid || customer.phone;
       const result = await evolutionService.sendTextMessage(recipient, texto);
-      const conversation = await conversationModel.findOrCreateOpenByCustomer(customer.id);
+      const conversation = await conversationModel.findOrCreateOpenByCustomer(customer.id, session.id);
       const row = await messageModel.create({
         conversationId: conversation.id,
         customerId: customer.id,

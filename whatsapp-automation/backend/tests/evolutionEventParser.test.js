@@ -192,6 +192,38 @@ describe('evolutionEventParser', () => {
   test('parseConnectionUpdate normaliza el estado de conexion', () => {
     const result = parser.parseConnectionUpdate({ data: { state: 'open' } });
     expect(result.state).toBe('open');
+    expect(result).toEqual({
+      state: 'open',
+      statusReason: null,
+      wuid: null,
+      ownerJid: null,
+      owner: null,
+      profileName: null,
+      pushName: null,
+    });
+  });
+
+  test('parseConnectionUpdate extrae la identidad de la cuenta vinculada', () => {
+    const result = parser.parseConnectionUpdate({
+      data: {
+        state: 'open',
+        statusReason: 200,
+        wuid: '51999000111:2@s.whatsapp.net',
+        ownerJid: '51999000111@s.whatsapp.net',
+        owner: '51999000111@c.us',
+        profileName: 'Mi Negocio',
+        pushName: 'Dueno',
+      },
+    });
+    expect(result).toMatchObject({
+      state: 'open',
+      statusReason: 200,
+      wuid: '51999000111:2@s.whatsapp.net',
+      ownerJid: '51999000111@s.whatsapp.net',
+      owner: '51999000111@c.us',
+      profileName: 'Mi Negocio',
+      pushName: 'Dueno',
+    });
   });
 
   test('parseMessagesUpdate traduce los ACK de WhatsApp a estados del panel', () => {

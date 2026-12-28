@@ -23,6 +23,7 @@ describe('evolution.service cuando el host de Evolution API no existe', () => {
   let createMock;
   let getMock;
   let postMock;
+  let deleteMock;
   let dbQueryMock;
 
   beforeEach(() => {
@@ -35,7 +36,8 @@ describe('evolution.service cuando el host de Evolution API no existe', () => {
     };
     getMock = jest.fn().mockRejectedValue(fallbackError);
     postMock = jest.fn();
-    createMock = jest.fn(() => ({ get: getMock, post: postMock }));
+    deleteMock = jest.fn();
+    createMock = jest.fn(() => ({ get: getMock, post: postMock, delete: deleteMock }));
     dbQueryMock = jest.fn().mockResolvedValue({ rows: [] });
     jest.doMock('../src/config/database', () => ({
       pool: { query: dbQueryMock },
@@ -146,5 +148,69 @@ describe('evolution.service cuando el host de Evolution API no existe', () => {
     service.clearUrlCache();
     await service.checkConnection();
     expect(getMock).toHaveBeenCalledTimes(3);
+  });
+
+  test('deleteInstance elimina la instancia (credenciales/cache) en Evolution', async () => {
+    deleteMock.mockResolvedValue({ data: { status: 'SUCCESS' } });
+    const service = require('../src/services/evolution.service');
+
+    const result = await service.deleteInstance();
+
+    expect(result).toEqual({ status: 'SUCCESS' });
+    expect(deleteMock).toHaveBeenCalledWith('/instance/delete/whatsapp-bot');
+  });
+
+  test('deleteInstance tolera una instancia que ya no existe', async () => {
+    deleteMock.mockRejectedValue({ message: 'not found', response: { status: 404, data: {} } });
+    const service = require('../src/services/evolution.service');
+
+    const result = await service.deleteInstance();
+
+    expect(result.status).toBe('SUCCESS');
+    expect(result.message).toMatch(/no existe/i);
+  });
+
+  test('checkConnection sigue consultando una sola vez la API (sin fetchInstances)', async () => {
+    getMock.mockResolvedValue({ data: { instance: { state: 'open' } } });
+    const service = require('../src/services/evolution.service');
+
+    await service.checkConnection();
+
+    expect(getMock).toHaveBeenCalledTimes(1);
+    expect(getMock.mock.calls[0][0]).toBe('/instance/connectionState/whatsapp-bot');
+  });
+
+  test('getAccountInfo devuelve telefono/nombre de la instancia vinculada (mejor esfuerzo)', async () => {
+    getMock.mockImplementation((url) => {
+      if (url === '/instance/fetchInstances') {
+        return Promise.resolve({
+          data: [
+            { name: 'otra', ownerJid: '51900000000@s.whatsapp.net' },
+            { name: 'whatsapp-bot', ownerJid: '51999000111@s.whatsapp.net', profileName: 'Mi Negocio' },
+          ],
+        });
+      }
+      return Promise.resolve({ data: { instance: { state: 'open' } } });
+    });
+    const service = require('../src/services/evolution.service');
+
+    const info = await service.getAccountInfo();
+
+    expect(info).toMatchObject({
+      ownerJid: '51999000111@s.whatsapp.net',
+      phone: '51999000111',
+      profileName: 'Mi Negocio',
+    });
+    expect(getMock).toHaveBeenCalledWith(
+      '/instance/fetchInstances',
+      expect.objectContaining({ params: { instanceName: 'whatsapp-bot' } })
+    );
+  });
+
+  test('getAccountInfo nunca lanza: si Evolution falla devuelve objeto vacio', async () => {
+    getMock.mockRejectedValue(new Error('sin conexion'));
+    const service = require('../src/services/evolution.service');
+
+    await expect(service.getAccountInfo()).resolves.toEqual({});
   });
 });

@@ -158,6 +158,12 @@ function parseConnectionUpdate(payload) {
   return {
     state: entry?.state || null,
     statusReason: entry?.statusReason !== undefined ? entry.statusReason : null,
+    // Identidad de la cuenta vinculada (segun version de Evolution/Baileys).
+    wuid: entry?.wuid || null,
+    ownerJid: entry?.ownerJid || null,
+    owner: entry?.owner ?? null,
+    profileName: entry?.profileName || null,
+    pushName: entry?.pushName || null,
   };
 }
 

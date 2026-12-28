@@ -7,6 +7,7 @@ const conversationModel = require('../models/conversation.model');
 const customerModel = require('../models/customer.model');
 const queueModel = require('../models/messageQueue.model');
 const evolutionService = require('../services/evolution.service');
+const whatsappSessionService = require('../services/whatsappSession.service');
 const mediaService = require('../services/media.service');
 const aiService = require('../services/ai.service');
 const logModel = require('../models/automationLog.model');
@@ -22,6 +23,20 @@ async function buildTranscript(conversationId, limit = 30) {
     .join('\n');
 }
 
+// La vista de chat en vivo (lectura de mensajes de una conversacion, envios,
+// edicion y borrado) solo opera sobre conversaciones de la sesion de WhatsApp
+// activa. Las conversaciones de sesiones cerradas siguen en la base como
+// historial permanente, pero no se exponen en la bandeja activa.
+async function assertConversationInLiveSession(conversation) {
+  const session = await whatsappSessionService.getLiveSession();
+  if (!session || !conversation || Number(conversation.session_id) !== Number(session.id)) {
+    const err = new Error('Conversacion no disponible: pertenece a una sesion de WhatsApp cerrada');
+    err.status = 409;
+    throw err;
+  }
+  return session;
+}
+
 async function list(req, res, next) {
   try {
     const limit = Math.min(parseInt(req.query.limit, 10) || 50, 200);
@@ -31,6 +46,9 @@ async function list(req, res, next) {
       if (!/^\d+$/.test(String(req.query.conversation_id))) {
         return res.status(400).json({ error: 'conversation_id debe ser un numero entero' });
       }
+      const conversation = await conversationModel.findById(req.query.conversation_id);
+      if (!conversation) return res.status(404).json({ error: 'Conversacion no encontrada' });
+      await assertConversationInLiveSession(conversation);
       // Chat en vivo: con since_id el panel pide SOLO los mensajes nuevos
       // (polling incremental: sin duplicados ni recargar el historial).
       if (req.query.since_id && /^\d+$/.test(String(req.query.since_id))) {
@@ -48,6 +66,8 @@ async function list(req, res, next) {
       return res.json(messages);
     }
 
+    // Historial permanente (sin conversation_id): no se restringe a la sesion
+    // activa ni se modifica.
     const messages = await messageModel.list({ limit, offset });
     res.json(messages);
   } catch (err) {
@@ -79,9 +99,9 @@ async function remove(req, res, next) {
     if (!message) return res.status(404).json({ error: 'Mensaje no encontrado' });
 
     const conversation = await conversationModel.findById(message.conversation_id);
-    const customer = conversation
-      ? await customerModel.findById(conversation.customer_id)
-      : null;
+    if (!conversation) return res.status(404).json({ error: 'Conversacion no encontrada' });
+    await assertConversationInLiveSession(conversation);
+    const customer = await customerModel.findById(conversation.customer_id);
 
     let whatsappRevoked = false;
     let whatsappError = null;
@@ -138,6 +158,7 @@ async function send(req, res, next) {
 
     const conversation = await conversationModel.findById(conversationId);
     if (!conversation) return res.status(404).json({ error: 'Conversacion no encontrada' });
+    await assertConversationInLiveSession(conversation);
     const customer = await customerModel.findById(conversation.customer_id);
     if (!customer) return res.status(404).json({ error: 'Cliente no encontrado' });
 
@@ -208,6 +229,7 @@ async function loadConversationContext(conversationId) {
     err.status = 404;
     throw err;
   }
+  await assertConversationInLiveSession(conversation);
   const customer = await customerModel.findById(conversation.customer_id);
   if (!customer) {
     const err = new Error('Cliente no encontrado');
@@ -437,6 +459,9 @@ async function statuses(req, res, next) {
     if (!/^\d+$/.test(String(req.query.conversation_id)) || Number.isNaN(conversationId)) {
       return res.status(400).json({ error: 'conversation_id debe ser un numero entero' });
     }
+    const conversation = await conversationModel.findById(conversationId);
+    if (!conversation) return res.status(404).json({ error: 'Conversacion no encontrada' });
+    await assertConversationInLiveSession(conversation);
     const rows = await messageModel.listStatuses(conversationId);
     return res.json(rows);
   } catch (err) {
@@ -451,6 +476,9 @@ async function clearConversation(req, res, next) {
     if (!/^\d+$/.test(String(req.query.conversation_id)) || Number.isNaN(conversationId)) {
       return res.status(400).json({ error: 'conversation_id debe ser un numero entero' });
     }
+    const conversation = await conversationModel.findById(conversationId);
+    if (!conversation) return res.status(404).json({ error: 'Conversacion no encontrada' });
+    await assertConversationInLiveSession(conversation);
     const deleted = await messageModel.deleteByConversation(conversationId);
     return res.json({ deleted });
   } catch (err) {
@@ -545,6 +573,7 @@ async function suggestions(req, res, next) {
     }
     const conversation = await conversationModel.findById(conversationId);
     if (!conversation) return res.status(404).json({ error: 'Conversacion no encontrada' });
+    await assertConversationInLiveSession(conversation);
     const customer = await customerModel.findById(conversation.customer_id);
 
     if (!aiService.isEnabled()) {
@@ -585,6 +614,7 @@ async function summary(req, res, next) {
     }
     const conversation = await conversationModel.findById(conversationId);
     if (!conversation) return res.status(404).json({ error: 'Conversacion no encontrada' });
+    await assertConversationInLiveSession(conversation);
 
     if (!aiService.isEnabled()) {
       return res.status(503).json({ error: 'La IA no esta configurada' });

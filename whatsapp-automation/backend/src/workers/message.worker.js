@@ -26,6 +26,7 @@ const settingsModel = require('../models/systemSetting.model');
 const rateCounterModel = require('../models/rateCounter.model');
 const workerLock = require('../models/workerLock.model');
 const evolutionService = require('../services/evolution.service');
+const whatsappSessionService = require('../services/whatsappSession.service');
 const rateLimiter = require('../services/rateLimiter.service');
 const anomalyDetection = require('../services/anomalyDetection.service');
 const businessHours = require('../utils/businessHours');
@@ -147,6 +148,16 @@ async function processOne(item, { deadline = null } = {}) {
     return 'skipped';
   }
 
+  // 5.b Sesion de WhatsApp activa: el envio y la conversacion donde se
+  //     registra pertenecen a la sesion vinculada vigente. Sin sesion (p. ej.
+  //     se desconecto justo despues) el mensaje queda pendiente para no
+  //     escribir en conversaciones de una sesion cerrada.
+  const session = await whatsappSessionService.ensureActiveSession({});
+  if (!session || !session.id) {
+    logger.warn({ id: item.id }, 'Sin sesion de WhatsApp activa, mensaje queda pendiente');
+    return 'skipped';
+  }
+
   // 6. Limites (minuto/hora/dia)
   const limitCheck = await rateLimiter.checkSendLimits();
   if (!limitCheck.allowed) {
@@ -200,7 +211,7 @@ async function processOne(item, { deadline = null } = {}) {
       await queueModel.markSent(item.id);
       await rateLimiter.recordSend();
 
-      const conversation = await conversationModel.findOrCreateOpenByCustomer(item.customer_id);
+      const conversation = await conversationModel.findOrCreateOpenByCustomer(item.customer_id, session.id);
       await messageModel.create({
         conversationId: conversation.id,
         customerId: item.customer_id,

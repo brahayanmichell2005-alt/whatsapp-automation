@@ -141,7 +141,10 @@ describe('intake: registra el aviso sin descargar el archivo', () => {
       ensureForCustomer: async () => ({ opted_out: false }),
     });
     inject('models/conversation.model', {
-      findOrCreateOpenByCustomer: async () => ({ id: 10, status: 'OPEN' }),
+      findOrCreateOpenByCustomer: async (customerId, sessionId) => {
+        calls.conversationArgs = { customerId, sessionId };
+        return { id: 10, status: 'OPEN' };
+      },
       touchLastMessage: async () => {},
     });
     inject('models/message.model', {
@@ -173,6 +176,9 @@ describe('intake: registra el aviso sin descargar el archivo', () => {
       },
       extractMedia: () => null,
     });
+    inject('services/whatsappSession.service', {
+      resolveSessionForIntake: async () => ({ id: 7 }),
+    });
     inject('workers/message.worker', { tick: async () => ({}) });
 
     const intake = load('services/messageIntake.service');
@@ -189,6 +195,7 @@ describe('intake: registra el aviso sin descargar el archivo', () => {
     });
 
     assert.equal(calls.decrypt, 0, 'no debe descargar ni descifrar el archivo');
+    assert.deepEqual(calls.conversationArgs, { customerId: 1, sessionId: 7 });
     assert.equal(calls.created.messageType, 'OTHER');
     assert.equal(calls.created.media, null);
     assert.equal(calls.created.mediaKind, 'VIEW_ONCE');
