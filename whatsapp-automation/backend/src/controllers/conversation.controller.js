@@ -1,7 +1,11 @@
 // Controller de conversaciones (Seccion 8 y Seccion 34 - API REST).
 
 const conversationModel = require('../models/conversation.model');
+const attentionModeService = require('../services/attentionMode.service');
 
+// OPEN/PENDING/CLOSED son estados de ciclo de vida de la conversacion.
+// HUMAN/OPEN se aceptan como alias historico del modo de atencion del cliente
+// (customers.ai_paused): HUMAN = pausar IA, OPEN = reactivar IA.
 const VALID_STATUSES = ['OPEN', 'PENDING', 'HUMAN', 'CLOSED'];
 
 async function list(req, res, next) {
@@ -30,14 +34,18 @@ async function getById(req, res, next) {
   }
 }
 
-// Permite cambiar el estado (por ejemplo, derivar a un agente humano: Seccion 8)
-// y opcionalmente asignar un agente.
+// Permite cambiar el estado de ciclo de vida (PENDING/CLOSED), anclar o
+// asignar agente. Por compatibilidad, status OPEN/HUMAN actua como alias del
+// modo de atencion del cliente: actualiza customers.ai_paused (fuente unica)
+// y normaliza la conversacion a OPEN. Asi el selector antiguo y la casilla del
+// CRM quedan sincronizados sin duplicar estado.
 async function update(req, res, next) {
   try {
     const existing = await conversationModel.findById(req.params.id);
     if (!existing) return res.status(404).json({ error: 'Conversacion no encontrada' });
 
-    if (req.body.status && !VALID_STATUSES.includes(req.body.status)) {
+    const rawStatus = req.body.status;
+    if (rawStatus !== undefined && !VALID_STATUSES.includes(rawStatus)) {
       return res.status(400).json({ error: `status debe ser uno de: ${VALID_STATUSES.join(', ')}` });
     }
 
@@ -49,21 +57,31 @@ async function update(req, res, next) {
       return res.status(400).json({ error: 'assigned_to debe ser el id numerico de un usuario' });
     }
 
-    const updated = await conversationModel.updateStatus(
-      req.params.id,
-      req.body.status !== undefined ? req.body.status : existing.status,
-      {
-        assignedTo: req.body.assigned_to,
-        // Anclar/desanclar en la bandeja (queda primera siempre).
-        pinned:
-          req.body.pinned === true || req.body.pinned === 'true'
-            ? true
-            : req.body.pinned === false || req.body.pinned === 'false'
-              ? false
-              : undefined,
-      }
-    );
-    res.json(updated);
+    const actorId = req.user ? (req.user.id ?? req.user.sub ?? null) : null;
+    let lifecycleStatus = rawStatus !== undefined ? rawStatus : existing.status;
+    let attention = null;
+    if (rawStatus === 'OPEN' || rawStatus === 'HUMAN') {
+      const wantPaused = rawStatus === 'HUMAN';
+      attention = await attentionModeService.setCustomerAttentionMode(existing.customer_id, wantPaused, {
+        source: 'conversation_update',
+        actorId,
+      });
+      lifecycleStatus = 'OPEN';
+    }
+
+    const updated = await conversationModel.updateStatus(req.params.id, lifecycleStatus, {
+      assignedTo: req.body.assigned_to,
+      // Anclar/desanclar en la bandeja (queda primera siempre).
+      pinned:
+        req.body.pinned === true || req.body.pinned === 'true'
+          ? true
+          : req.body.pinned === false || req.body.pinned === 'false'
+            ? false
+            : undefined,
+    });
+    // Se conserva la forma de la respuesta (fila de conversations) y se agrega
+    // el modo efectivo del cliente para el alias OPEN/HUMAN.
+    res.json(attention ? { ...updated, customer_ai_paused: attention.ai_paused === true } : updated);
   } catch (err) {
     next(err);
   }

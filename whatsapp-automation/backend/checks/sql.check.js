@@ -121,6 +121,8 @@ const CASES = {
     markFailed: [[1, 'boom']],
     incrementAttempt: [[1, 'boom']],
     cancelPendingByCustomer: [[1]],
+    cancelPendingAiRepliesByCustomer: [[1]],
+    markCancelled: [[1, 'IA en pausa para este cliente'], [1]],
     requeueStale: [[5]],
     pauseAllPending: [[]],
     resumeAllPaused: [[]],
@@ -360,6 +362,36 @@ describe('Comportamiento de los modelos', () => {
     const { text, params } = fakePg.calls[0];
     assert.match(text, /status = \$1, assigned_to = \$2, closed_at = NOW\(\) WHERE id = \$3/);
     assert.deepEqual(params, ['CLOSED', 3, 9]);
+  });
+
+  test('updateStatus OPEN limpia closed_at al reabrir', async () => {
+    await load('models/conversation.model.js').updateStatus(9, 'OPEN');
+    const { text, params } = fakePg.calls[0];
+    assert.match(text, /status = \$1, closed_at = NULL WHERE id = \$2/);
+    assert.deepEqual(params, ['OPEN', 9]);
+  });
+
+  test('queue.cancelPendingAiRepliesByCustomer excluye campanas y programados manuales', async () => {
+    fakePg.handler = async () => ({ rows: [], rowCount: 2 });
+    const q = load('models/messageQueue.model.js');
+    const n = await q.cancelPendingAiRepliesByCustomer(7);
+    assert.equal(n, 2);
+    const { text, params } = fakePg.calls[0];
+    assert.match(text, /SET status = 'CANCELLED'/);
+    assert.match(text, /status IN \('PENDING', 'PAUSED'\)/);
+    assert.match(text, /campaign_id IS NULL/);
+    assert.match(text, /scheduled_message_id IS NULL/);
+    assert.deepEqual(params, [7]);
+  });
+
+  test('queue.markCancelled marca CANCELLED el item indicado con su motivo', async () => {
+    const q = load('models/messageQueue.model.js');
+    await q.markCancelled(5, 'IA en pausa');
+    const { text, params } = fakePg.calls[0];
+    assert.match(text, /SET status = 'CANCELLED'/);
+    assert.match(text, /error_message = COALESCE\(\$1, error_message\)/);
+    assert.match(text, /WHERE id = \$2/);
+    assert.deepEqual(params, ['IA en pausa', 5]);
   });
 
   test('customer.list filtra y pagina en SQL escapando comodines de LIKE', async () => {

@@ -56,6 +56,11 @@ function makeWorld(extra = {}) {
     },
     markSent: async (id) => { rec('markSent'); w.queue.find((i) => i.id === id).status = 'SENT'; },
     markFailed: async (id) => { rec('markFailed'); w.queue.find((i) => i.id === id).status = 'FAILED'; },
+    markCancelled: async (id, reason) => {
+      rec('markCancelled');
+      const it = w.queue.find((i) => i.id === id);
+      if (it) { it.status = 'CANCELLED'; it.error_message = reason || null; }
+    },
     incrementAttempt: async (id) => { rec('incrementAttempt'); const it = w.queue.find((i) => i.id === id); it.status = 'PENDING'; it.attempts += 1; },
     requeueStale: async (minutes) => {
       rec('requeueStale');
@@ -67,7 +72,12 @@ function makeWorld(extra = {}) {
   inject('models/customer.model.js', {
     findById: async (id) => {
       rec('customerFind');
-      return { id, phone: '51999000111', remote_jid: null };
+      return {
+        id,
+        phone: '51999000111',
+        remote_jid: null,
+        ai_paused: Boolean(w.aiPausedCustomers && w.aiPausedCustomers[id]),
+      };
     },
   });
   inject('models/message.model.js', { create: async () => { rec('messageCreate'); return { id: 1 }; } });
@@ -228,6 +238,46 @@ describe('Worker de envio', () => {
     assert.equal(r.sent, 1, 'solo cabe 1 por minuto');
     assert.equal(world.count('log:rate_limit_hit'), 1);
     assert.equal(world.queue[1].status, 'PENDING');
+  });
+
+  test('IA en pausa (modo HUMANO): cancela la respuesta automatica pendiente sin gastar limites', async () => {
+    const { world, worker } = fresh({}, { aiPausedCustomers: { 1: true } });
+    world.queue = [item(1)];
+    const r = await worker.tick({ budgetMs: 45000 });
+
+    assert.equal(r.sent, 0);
+    assert.equal(r.cancelled, 1);
+    assert.equal(world.count('send'), 0);
+    assert.equal(world.queue[0].status, 'CANCELLED');
+    assert.equal(world.count('log:queue_cancelled_ai_paused'), 1);
+    assert.equal(world.count('increment'), 0, 'no consume cupos minuto/hora/dia');
+    assert.equal(world.count('slotAcquire'), 0, 'no toma el semaforo de concurrencia');
+    assert.equal(world.count('markProcessing'), 0);
+  });
+
+  test('IA en pausa no afecta campanas ni mensajes programados manuales', async () => {
+    const { world, worker } = fresh({}, { aiPausedCustomers: { 1: true } });
+    world.queue = [
+      { ...item(1), campaign_id: 5 },
+      { ...item(2), scheduled_message_id: 9 },
+    ];
+    const r = await worker.tick({ budgetMs: 45000 });
+
+    assert.equal(r.sent, 2);
+    assert.equal(r.cancelled, 0);
+    assert.equal(world.count('send'), 2);
+    assert.equal(world.queue.every((i) => i.status === 'SENT'), true);
+  });
+
+  test('mezcla: cancela solo la respuesta IA y sigue con la campana del mismo cliente', async () => {
+    const { world, worker } = fresh({}, { aiPausedCustomers: { 1: true } });
+    world.queue = [item(1), { ...item(2), campaign_id: 5 }];
+    const r = await worker.tick({ budgetMs: 45000 });
+
+    assert.equal(r.cancelled, 1);
+    assert.equal(r.sent, 1);
+    assert.equal(world.queue[0].status, 'CANCELLED');
+    assert.equal(world.queue[1].status, 'SENT');
   });
 
   test('error de envio con intentos disponibles: reintenta y evalua anomalias', async () => {

@@ -67,13 +67,30 @@ async function isAutomationActive() {
   return status !== 'PAUSED' && status !== 'STOPPED' && pauseFlag !== 'true';
 }
 
+// Cancela una respuesta automatica porque el cliente paso a modo HUMANO
+// (customers.ai_paused = true). No aplica a campanas ni programados manuales.
+async function cancelPausedAiItem(item) {
+  await queueModel.markCancelled(item.id, 'IA en pausa para este cliente (modo HUMANO)');
+  try {
+    await logModel.record({
+      eventType: 'queue_cancelled_ai_paused',
+      level: 'INFO',
+      message: `Mensaje ${item.id} cancelado: la IA esta en pausa para el cliente ${item.phone}`,
+      metadata: { customerId: item.customer_id, queueItemId: item.id },
+    });
+  } catch (err) {
+    logger.error({ err: err.message, id: item.id }, 'No se pudo registrar la cancelacion por IA en pausa');
+  }
+}
+
 // Procesa un mensaje de la cola. Devuelve que paso, para que tick() decida si
 // seguir con el siguiente:
-//   'sent'     -> enviado                          (hubo avance)
-//   'failed'   -> descartado definitivamente       (hubo avance)
-//   'retry'    -> fallo, quedo PENDING para reintentar
-//   'skipped'  -> no toca enviar ahora (pausa, horario, limite, WhatsApp desconectado)
-//   'deferred' -> no alcanza el tiempo de esta ejecucion; se envia en la siguiente
+//   'sent'      -> enviado                          (hubo avance)
+//   'failed'    -> descartado definitivamente       (hubo avance)
+//   'cancelled' -> cancelado por modo HUMANO         (hubo avance)
+//   'retry'     -> fallo, quedo PENDING para reintentar
+//   'skipped'   -> no toca enviar ahora (pausa, horario, limite, WhatsApp desconectado)
+//   'deferred'  -> no alcanza el tiempo de esta ejecucion; se envia en la siguiente
 async function processOne(item, { deadline = null } = {}) {
   // 1. Automatizacion activa
   if (!(await isAutomationActive())) {
@@ -97,6 +114,19 @@ async function processOne(item, { deadline = null } = {}) {
       message: `Mensaje ${item.id} cancelado: cliente ${item.phone} esta en opt-out`,
     });
     return 'failed';
+  }
+
+  // 3.b Modo de atencion por cliente (customers.ai_paused). Solo afecta a
+  //     respuestas automaticas (sin campana ni programado manual): si el
+  //     cliente esta en modo HUMANO se cancelan en lugar de enviarse. Se
+  //     comprueba antes de consumir limites o cupos de concurrencia.
+  const isAiReply = !item.campaign_id && !item.scheduled_message_id;
+  if (isAiReply) {
+    const customer = await customerModel.findById(item.customer_id);
+    if (customer && customer.ai_paused === true) {
+      await cancelPausedAiItem(item);
+      return 'cancelled';
+    }
   }
 
   // 4. Intervalo permitido (control de carga, nunca evasion - Seccion 12).
@@ -154,6 +184,12 @@ async function processOne(item, { deadline = null } = {}) {
     // 9. Envio. Los chats @lid no tienen un telefono real: se usa el JID
     // completo guardado en el cliente; el resto sigue enviando por telefono.
     const customer = await customerModel.findById(item.customer_id);
+    // Reconfirmacion justo antes de enviar: si el operador pauso la IA
+    // mientras el mensaje esperaba turno, la respuesta automatica no sale.
+    if (isAiReply && customer && customer.ai_paused === true) {
+      await cancelPausedAiItem(item);
+      return 'cancelled';
+    }
     const recipient = (customer && customer.remote_jid) || item.phone;
     const result = await evolutionService.sendTextMessage(recipient, item.message);
     sent = true;
@@ -268,7 +304,7 @@ async function tick({ budgetMs = null } = {}) {
   const lockTtlSeconds = lockTtlSecondsFor(budgetMs);
 
   let locked = false;
-  const summary = { locked: false, processed: 0, sent: 0, failed: 0, requeued: 0 };
+  const summary = { locked: false, processed: 0, sent: 0, failed: 0, cancelled: 0, requeued: 0 };
 
   try {
     locked = await workerLock.acquire(LOCK_NAME, lockTtlSeconds);
@@ -298,6 +334,10 @@ async function tick({ budgetMs = null } = {}) {
         }
         if (outcome === 'failed') {
           summary.failed += 1;
+          progressed = true;
+        }
+        if (outcome === 'cancelled') {
+          summary.cancelled += 1;
           progressed = true;
         }
 

@@ -93,6 +93,35 @@ async function cancelPendingByCustomer(customerId) {
   );
 }
 
+// Cancela SOLO las respuestas automaticas (IA/bot) aun no enviadas de un
+// cliente: excluye campanas (campaign_id) y mensajes programados manuales
+// (scheduled_message_id). Devuelve cuantos items se cancelaron.
+async function cancelPendingAiRepliesByCustomer(customerId) {
+  const result = await pool.query(
+    `UPDATE message_queue
+        SET status = 'CANCELLED',
+            error_message = COALESCE(error_message, 'IA en pausa para este cliente')
+      WHERE customer_id = $1
+        AND status IN ('PENDING', 'PAUSED')
+        AND campaign_id IS NULL
+        AND scheduled_message_id IS NULL`,
+    [customerId]
+  );
+  return result.rowCount || 0;
+}
+
+// Marca un item puntual de la cola como cancelado (p. ej. el worker detecta
+// que la IA fue pausada para ese cliente justo antes de enviarlo).
+async function markCancelled(id, reason = null) {
+  await pool.query(
+    `UPDATE message_queue
+        SET status = 'CANCELLED',
+            error_message = COALESCE($1, error_message)
+      WHERE id = $2`,
+    [reason, id]
+  );
+}
+
 // En serverless una ejecucion puede cortarse (timeout, redeploy) justo despues
 // de marcar un mensaje como PROCESSING. Los que llevan demasiado tiempo asi
 // vuelven a PENDING para no quedar atascados para siempre.
@@ -151,6 +180,8 @@ module.exports = {
   markFailed,
   incrementAttempt,
   cancelPendingByCustomer,
+  cancelPendingAiRepliesByCustomer,
+  markCancelled,
   requeueStale,
   pauseAllPending,
   resumeAllPaused,

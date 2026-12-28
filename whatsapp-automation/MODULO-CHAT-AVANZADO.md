@@ -45,7 +45,7 @@ responde; la IA, la transcripción y el envío corren en cola/worker.
 ### Chat en vivo (pestaña "Chat en vivo")
 - **3 columnas**: lista de conversaciones | chat | panel del asistente.
 - **Lista**: nombre, teléfono, vista previa, hora, no leídos (insignia),
-  modo de atención (🙋 humano / ✔️ cerrada) y buscador.
+  modo de atención del cliente (🙋 humano / ✔️ conversación cerrada) y buscador.
 - **Chat**: burbujas diferenciadas, marcas de tiempo, borrado por mensaje,
   **multimedia inline**: imágenes, stickers (carga diferida) y notas de voz
   (reproductor), todo servido descifrado por `GET /api/messages/:id/media`.
@@ -72,12 +72,22 @@ responde; la IA, la transcripción y el envío corren en cola/worker.
   > `STOPPED` (el worker descarta todos los envíos). El botón *Reanudar*
   > de la pestaña Cola NO reactiva la automatización: usa *Activar* en
   > pestaña Estado.
-- **Por conversación** (selector del chat):
-  - `OPEN` (🤖 Automático): la IA responde.
-  - `HUMAN` (🙋 Humano): pausa la IA de esa conversación; el operador
-    responde desde la barra. El webhook registra
-    `auto_reply_skipped: conversacion en atencion humana`.
-  - `CLOSED` (✔️ Cerrada).
+- **Por contacto** (selector del chat `#chat-mode` y casilla del CRM):
+  - La **fuente única de verdad** es `customers.ai_paused`, persistente por
+    cliente: `false` = **AUTOMÁTICO** (🤖 la IA responde) y `true` = **HUMANO**
+    (🙋 la IA no responde; atiende el operador). Ambos controles del panel
+    escriben el mismo estado vía `PUT /api/customers/:id { ai_paused }` y se
+    mantienen sincronizados; ningún temporizador, polling ni evento de la IA
+    cambia el modo.
+  - Al pasar a humano se cancelan las respuestas de IA pendientes de ese
+    cliente (sin tocar campañas ni mensajes programados manuales) y el webhook
+    registra `auto_reply_skipped: IA en pausa para este cliente (modo HUMANO)`.
+  - `conversations.status` queda solo para ciclo de vida (`OPEN`, `PENDING`,
+    `CLOSED`). `PUT /api/conversations/:id {status}` acepta `OPEN`/`HUMAN` como
+    alias histórico del modo (actualiza `customers.ai_paused` y normaliza la
+    conversación a `OPEN`), y `CLOSED`/`PENDING` para el ciclo de vida.
+  - El marcador `[ASESOR]` de la IA se limpia del mensaje y solo registra la
+    sugerencia `advisor_suggested`; **no** cambia el modo a humano.
 
 ### Multimodal
 - **Audios**: descifrado + transcripción Gemini (es-419). El bot responde
@@ -109,7 +119,8 @@ responde; la IA, la transcripción y el envío corren en cola/worker.
 | `GET /api/messages/suggestions?conversation_id=X` | Respuesta sugerida (NO se envía) |
 | `GET /api/messages/summary?conversation_id=X` | Resumen de la conversación |
 | `DELETE /api/messages/:id` | Borrar del panel (+ WhatsApp si aplica) |
-| `PUT /api/conversations/:id` `{status}` | Cambiar modo (OPEN/HUMAN/CLOSED) |
+| `PUT /api/conversations/:id` `{status}` | Ciclo de vida (`PENDING`/`CLOSED`); alias histórico `OPEN`/`HUMAN` → `customers.ai_paused` |
+| `PUT /api/customers/:id` `{ai_paused}` | Modo de atención del contacto (`false` = automático, `true` = humano) |
 
 ## 5. Seguridad
 
@@ -133,7 +144,8 @@ responde; la IA, la transcripción y el envío corren en cola/worker.
 6. ✅ Sin duplicados (dedup por `external_message_id` + `since_id`).
 7. ✅ Errores visibles y recuperables (poll reintenta; cola reintenta).
 8. ✅ Permisos: 401 sin token en `/media` (probado).
-9. ✅ Modo HUMAN detiene el envío automático (E2E: `auto_reply_skipped`).
+9. ✅ Modo HUMANO (`customers.ai_paused = true`) detiene el envío automático
+   (E2E: `auto_reply_skipped`) y persiste por contacto.
 10. ✅ Propuestas vs. enviados: caja de sugerencia marcada; el envío real
     solo por barra o IA automática.
 11. ✅ Backend + BD reales (Vercel + Supabase).
@@ -156,7 +168,10 @@ curl -s "https://<host>/api/messages/suggestions?conversation_id=8" -H "Authoriz
 curl -s "https://<host>/api/messages/summary?conversation_id=8" -H "Authorization: Bearer $T"
 curl -s -o img.jpg "https://<host>/api/messages/51/media?token=$T"
 
-# Modo humano (pausa IA en esa conversacion)
+# Modo humano (pausa IA para ese cliente)
+curl -s -X PUT https://<host>/api/customers/12 -H "Authorization: Bearer $T" \
+  -H 'Content-Type: application/json' -d '{"ai_paused":true}'
+# Equivalente histórico (alias): actualiza customers.ai_paused y deja la conversacion en OPEN
 curl -s -X PUT https://<host>/api/conversations/8 -H "Authorization: Bearer $T" \
   -H 'Content-Type: application/json' -d '{"status":"HUMAN"}'
 ```

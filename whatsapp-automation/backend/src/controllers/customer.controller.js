@@ -1,6 +1,7 @@
 // Controller CRUD de clientes (Seccion 7 y Seccion 34 - API REST).
 
 const customerModel = require('../models/customer.model');
+const attentionModeService = require('../services/attentionMode.service');
 const { validateCreateCustomer, validateUpdateCustomer } = require('../validators/customer.validator');
 
 const VALID_STATUSES = ['ACTIVE', 'BLOCKED', 'ARCHIVED'];
@@ -95,12 +96,23 @@ async function update(req, res, next) {
       }
       body.notes = body.notes === null ? null : String(body.notes).slice(0, 4000);
     }
+    // Modo de atencion: ai_paused es la fuente unica (false = AUTOMATICO,
+    // true = HUMANO). Solo se aceptan booleanos o sus equivalentes en texto.
     if (body.ai_paused !== undefined) {
+      if (
+        body.ai_paused !== true &&
+        body.ai_paused !== false &&
+        body.ai_paused !== 'true' &&
+        body.ai_paused !== 'false'
+      ) {
+        return res.status(400).json({ error: 'ai_paused debe ser booleano (true/false)' });
+      }
       body.ai_paused = body.ai_paused === true || body.ai_paused === 'true';
     }
     // Solo se pasan las claves de la suite que vinieron en el body; el resto
-    // lo valida el validator de siempre.
-    const suiteKeys = ['funnel_stage', 'notes', 'ai_paused'].filter((k) => body[k] !== undefined);
+    // lo valida el validator de siempre. ai_paused lo gestiona
+    // attentionMode.service (persistencia + cancelar respuestas IA + log).
+    const suiteKeys = ['funnel_stage', 'notes'].filter((k) => body[k] !== undefined);
     const payload = {};
     for (const k of suiteKeys) payload[k] = body[k];
     if (req.body.name !== undefined) payload.name = req.body.name;
@@ -109,7 +121,15 @@ async function update(req, res, next) {
     if (req.body.interest_type !== undefined) payload.interest_type = req.body.interest_type;
     if (req.body.interest_level !== undefined) payload.interest_level = req.body.interest_level;
 
-    const updated = await customerModel.update(req.params.id, payload);
+    let updated = await customerModel.update(req.params.id, payload);
+    if (body.ai_paused !== undefined) {
+      const actorId = req.user ? (req.user.id ?? req.user.sub ?? null) : null;
+      const modeResult = await attentionModeService.setCustomerAttentionMode(req.params.id, body.ai_paused, {
+        source: 'customer_update',
+        actorId,
+      });
+      if (modeResult) updated = modeResult;
+    }
     res.json(updated);
   } catch (err) {
     next(err);

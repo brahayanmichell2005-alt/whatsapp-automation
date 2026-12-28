@@ -661,6 +661,11 @@ const chatState = {
   unread: {}, // {conversationId: noLeidos} (lo detecta el poll de la lista)
   lastSeenAt: {}, // ultima actividad vista por conversacion
   sending: false,
+  // Modo de atencion por cliente (customers.ai_paused): secuencia y overrides
+  // optimistas para que una respuesta vieja del polling no pise el cambio.
+  modeSeq: 0,
+  modeOverrides: {}, // { [customerId]: { paused, seq, pending } }
+  listRequestId: 0,
 };
 
 // URL del archivo (almacenado en BD o CDN) para <img>/<audio>: no pueden
@@ -867,12 +872,31 @@ function updateUnreadBadge() {
   }
 }
 
+// Aplica los cambios de modo aun no confirmados por el servidor (o pedidos
+// despues de iniciada la consulta) sobre la lista recibida del backend.
+function applyAttentionModeOverrides(conversations, seqAtStart) {
+  return (conversations || []).map((conv) => {
+    const ov = chatState.modeOverrides[conv.customer_id];
+    if (!ov) return conv;
+    if (ov.pending || ov.seq > seqAtStart) {
+      return { ...conv, customer_ai_paused: ov.paused };
+    }
+    // La lista ya se pidio despues de confirmar el cambio: manda el servidor.
+    delete chatState.modeOverrides[conv.customer_id];
+    return conv;
+  });
+}
+
 async function loadChatList() {
   const listEl = document.getElementById('chat-list');
   if (!listEl) return;
+  const requestId = ++chatState.listRequestId;
+  const seqAtStart = chatState.modeSeq;
   try {
     const conversations = await apiFetch('/api/conversations?view=chat&limit=50');
-    chatState.conversations = conversations || [];
+    // Descarta respuestas viejas si ya se pidio otra lista despues.
+    if (requestId !== chatState.listRequestId) return;
+    chatState.conversations = applyAttentionModeOverrides(conversations || [], seqAtStart);
     const filtro = chatState.filter.trim().toLowerCase();
     const visibles = chatState.conversations.filter((c) => {
       if (!filtro) return true;
@@ -889,7 +913,7 @@ async function loadChatList() {
             .slice(0, 42);
           const activa = c.id === chatState.conversationId ? ' active' : '';
           const unread = chatState.unread[c.id] || 0;
-          const modo = c.status === 'HUMAN' ? '🙋' : c.status === 'CLOSED' ? '✔️' : '';
+          const modo = c.customer_ai_paused === true ? '🙋' : c.status === 'CLOSED' ? '✔️' : '';
           const stageEmoji = { NUEVO: '🆕', NEGOCIANDO: '🤝', CERRADO: '🏆' }[c.customer_funnel_stage] || '';
           const pin = c.pinned ? '<span class="chat-item-pin" title="Anclada">📌</span>' : '';
           const hora = fmtTime(c.last_message_at);
@@ -923,12 +947,31 @@ async function loadChatList() {
   }
 }
 
-// Refleja el modo (estado) de la conversacion abierta en el selector.
+// Refleja el modo de atencion del cliente abierto (customers.ai_paused) en el
+// selector del chat, en la casilla del CRM y en el icono de la lista. Unica
+// fuente de verdad: el cliente, no conversations.status.
 function syncChatMode() {
-  const sel = document.getElementById('chat-mode');
-  if (!sel) return;
   const conv = chatState.conversations.find((c) => c.id === chatState.conversationId);
-  sel.value = conv && conv.status ? conv.status : 'OPEN';
+  const paused = !!(conv && conv.customer_ai_paused === true);
+  const sel = document.getElementById('chat-mode');
+  if (sel) {
+    sel.disabled = !conv;
+    sel.value = paused ? 'HUMAN' : 'AUTO';
+  }
+  const check = document.getElementById('crm-ai-paused');
+  if (check) check.checked = paused;
+  updateChatModeBadges();
+}
+
+// Actualiza solo el icono de modo de cada fila de la lista (sin reconstruirla).
+function updateChatModeBadges() {
+  const listEl = document.getElementById('chat-list');
+  if (!listEl) return;
+  chatState.conversations.forEach((c) => {
+    const el = listEl.querySelector(`[data-chat="${c.id}"] .chat-item-modo`);
+    if (!el) return;
+    el.textContent = c.customer_ai_paused === true ? '🙋' : c.status === 'CLOSED' ? '✔️' : '';
+  });
 }
 
 async function openChat(conversationId) {
@@ -1168,22 +1211,73 @@ async function requestSummary() {
   }
 }
 
-// Modo de atencion por conversacion (Seccion 6): HUMAN pausa las respuestas
-// automaticas de esa conversacion y el operador toma el control.
-async function changeChatMode(status) {
-  if (!chatState.conversationId) return;
-  try {
-    await apiFetch(`/api/conversations/${chatState.conversationId}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status }),
+// Modo de atencion por contacto. Fuente unica: customers.ai_paused
+// (false = AUTOMATICO / IA activa, true = HUMANO / IA en pausa).
+// El selector del chat y la casilla del CRM llaman a esta misma funcion.
+// Optimista: actualiza selector, casilla e icono de la lista al instante; si
+// el backend falla, revierte y resincroniza con el servidor. Los overrides con
+// secuencia evitan que una respuesta vieja del polling pise la eleccion.
+async function setCustomerAiMode(customerId, paused) {
+  if (!customerId) return;
+  const wantPaused = paused === true;
+  const prevConv = chatState.conversations.find((c) => c.customer_id === customerId);
+  const previous = prevConv ? prevConv.customer_ai_paused === true : false;
+  const seq = ++chatState.modeSeq;
+  chatState.modeOverrides[customerId] = { paused: wantPaused, seq, pending: true };
+
+  const applyLocal = (value) => {
+    chatState.conversations.forEach((c) => {
+      if (c.customer_id === customerId) c.customer_ai_paused = value;
     });
-    const conv = chatState.conversations.find((c) => c.id === chatState.conversationId);
-    if (conv) conv.status = status;
+    const cached = funnelCache.customers.find((c) => c.id === customerId);
+    if (cached) cached.ai_paused = value;
+    syncChatMode();
+  };
+  applyLocal(wantPaused);
+
+  try {
+    const updated = await apiFetch(`/api/customers/${customerId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ ai_paused: wantPaused }),
+    });
+    const current = chatState.modeOverrides[customerId];
+    if (!current || current.seq !== seq) return; // una eleccion mas nueva manda
+    const confirmed =
+      updated && updated.ai_paused !== undefined ? updated.ai_paused === true : wantPaused;
+    chatState.modeOverrides[customerId] = { paused: confirmed, seq, pending: false };
+    applyLocal(confirmed);
     loadChatList();
   } catch (err) {
-    alert(`No se pudo cambiar el modo: ${err.message}`);
+    const current = chatState.modeOverrides[customerId];
+    if (!current || current.seq !== seq) return;
+    delete chatState.modeOverrides[customerId];
+    applyLocal(previous);
+    loadChatList();
+    alert(`No se pudo cambiar el modo de atencion: ${err.message}`);
+  }
+}
+
+async function changeChatMode(value) {
+  const conv = chatState.conversations.find((c) => c.id === chatState.conversationId);
+  if (!conv || !conv.customer_id) return;
+  await setCustomerAiMode(conv.customer_id, value === 'HUMAN');
+}
+
+// Cierre de conversacion (menu "Marcar como cerrada"): es ciclo de vida, no
+// cambia el modo de atencion del cliente.
+async function closeConversation() {
+  const conv = chatState.conversations.find((c) => c.id === chatState.conversationId);
+  if (!conv) return;
+  try {
+    await apiFetch(`/api/conversations/${conv.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ status: 'CLOSED' }),
+    });
+    conv.status = 'CLOSED';
+    loadChatList();
     syncChatMode();
+  } catch (err) {
+    alert(`No se pudo cerrar la conversacion: ${err.message}`);
   }
 }
 
@@ -1719,7 +1813,7 @@ function bindChatExtras() {
       } else if (action === 'exportar') {
         exportChat();
       } else if (action === 'cerrar') {
-        changeChatMode('CLOSED');
+        closeConversation();
       } else if (action === 'bloquear') {
         blockChatCustomer();
       } else if (action === 'vaciar') {
@@ -1906,6 +2000,7 @@ function syncChatExtras() {
     btnPin.title = conv && conv.pinned ? 'Quitar anclaje' : 'Anclar arriba en la bandeja';
   }
   renderCrmCard(conv);
+  syncChatMode();
 }
 
 function crmDefaultWhen() {
@@ -1944,19 +2039,8 @@ function renderCrmCard(conv) {
   card.querySelector('#crm-stage').addEventListener('change', (e) => {
     setCustomerStage(crmCustomerId, e.target.value);
   });
-  card.querySelector('#crm-ai-paused').addEventListener('change', async (e) => {
-    const on = e.target.checked;
-    try {
-      await apiFetch(`/api/customers/${crmCustomerId}`, {
-        method: 'PUT',
-        body: JSON.stringify({ ai_paused: on }),
-      });
-      conv.customer_ai_paused = on;
-      loadChatList();
-    } catch (err) {
-      alert(err.message);
-      e.target.checked = !on;
-    }
+  card.querySelector('#crm-ai-paused').addEventListener('change', (e) => {
+    setCustomerAiMode(crmCustomerId, e.target.checked === true);
   });
   card.querySelector('#crm-notes-save').addEventListener('click', async () => {
     const val = card.querySelector('#crm-notes').value;

@@ -282,19 +282,6 @@ async function processAutomatedReply({ customer, conversation, content, prefs = 
     await funnelStageService.advanceFromMessage(customer, content);
   }
 
-  // Atencion humana (Seccion 8 modos): si el operador tomo el control de esta
-  // conversacion, la IA no responde automaticamente (evita que el bot y el
-  // operador manden respuestas contradictorias).
-  if (conversation && conversation.status === 'HUMAN') {
-    await logModel.record({
-      eventType: 'auto_reply_skipped',
-      level: 'INFO',
-      message: `Sin respuesta automatica para ${customer.phone}: conversacion en atencion humana`,
-      metadata: { customerId: customer.id, conversationId: conversation.id },
-    });
-    return;
-  }
-
   const optCommand = rulesService.detectOptCommand(content);
   if (optCommand === 'OPT_OUT') {
     await prefsModel.optOut(customer.id);
@@ -320,14 +307,15 @@ async function processAutomatedReply({ customer, conversation, content, prefs = 
     return;
   }
 
-  // ---- Pausa de IA por cliente (suite de ventas) ----
-  // Clientes VIP o con atencion 100% humana: el dueño los marca desde el
-  // panel (ai_paused) y la IA nunca les responde automaticamente.
+  // ---- Modo de atencion por contacto (fuente unica: customers.ai_paused) ----
+  // ai_paused = true (modo HUMANO): la IA no responde automaticamente; el
+  // operador atiende desde el panel. Es el UNICO criterio de modo: el estado
+  // de ciclo de vida de la conversacion (OPEN/CLOSED) no bloquea la IA.
   if (customer && customer.ai_paused === true) {
     await logModel.record({
       eventType: 'auto_reply_skipped',
       level: 'INFO',
-      message: `Sin respuesta automatica para ${customer.phone}: IA en pausa para este cliente`,
+      message: `Sin respuesta automatica para ${customer.phone}: IA en pausa para este cliente (modo HUMANO)`,
       metadata: { customerId: customer.id, conversationId: conversation.id },
     });
     return;
@@ -506,29 +494,28 @@ async function processAutomatedReply({ customer, conversation, content, prefs = 
     replySource = 'RULES';
   }
 
-  // ---- Transferencia a asesor humano (sistema existente, modo HUMAN) ----
+  // ---- Sugerencia de asesor humano (NO cambia el modo automaticamente) ----
   // La IA marca [ASESOR] cuando el cliente lo pide, esta molesto por segunda
   // vez, reclama garantia, pide cotizacion grande o no hay dato en el CRM.
-  // Se limpia el marcador de CUALQUIER posicion/mayusculas, se envia el
-  // mensaje natural al cliente y la conversacion pasa a modo HUMAN: el bot
-  // deja de responder y el operador la ve en el panel (Bandeja en Vivo).
+  // Se limpia el marcador de CUALQUIER posicion/mayusculas y se envia el
+  // mensaje natural al cliente. El modo de atencion (customers.ai_paused) NO
+  // se modifica: solo el operador puede cambiarlo desde el panel. Se registra
+  // un aviso para que el operador decida si toma el chat.
   let transfer = false;
   if (replySource === 'AI') {
     const split = aiService.splitTransfer(replyText);
     replyText = split.text;
     transfer = split.transfer;
-    if (transfer && conversation && conversation.status !== 'HUMAN') {
+    if (transfer) {
       try {
-        await conversationModel.updateStatus(conversation.id, 'HUMAN');
-        conversation.status = 'HUMAN';
         await logModel.record({
-          eventType: 'transfer_to_human',
+          eventType: 'advisor_suggested',
           level: 'WARN',
-          message: `Transferencia a asesor humano: ${customer.phone} (el bot aviso al cliente y dejo el chat en modo HUMAN)`,
+          message: `La IA sugirio atencion de un asesor para ${customer.phone}; el modo de atencion no cambio`,
           metadata: { customerId: customer.id, conversationId: conversation.id },
         });
       } catch (err) {
-        logger.error({ err: err.message }, 'No se pudo pasar la conversacion a modo HUMAN');
+        logger.error({ err: err.message }, 'No se pudo registrar la sugerencia de asesor');
       }
     }
   }
@@ -548,7 +535,7 @@ async function processAutomatedReply({ customer, conversation, content, prefs = 
   await logModel.record({
     eventType: 'auto_reply_queued',
     level: 'INFO',
-    message: `Respuesta automatica encolada para ${customer.phone} (clasificacion: ${classification.interestType}, origen: ${replySource}${transfer ? ', TRANSFERENCIA a asesor humano' : ''})`,
+    message: `Respuesta automatica encolada para ${customer.phone} (clasificacion: ${classification.interestType}, origen: ${replySource}${transfer ? ', SUGERENCIA de asesor humano (modo sin cambios)' : ''})`,
     metadata: { customerId: customer.id, conversationId: conversation.id, classification },
   });
 

@@ -57,6 +57,8 @@ async function updateStatus(id, status, { assignedTo = undefined, pinned = undef
   }
   if (status === 'CLOSED') {
     sets.push('closed_at = NOW()');
+  } else if (status === 'OPEN') {
+    sets.push('closed_at = NULL');
   }
   if (!sets.length) return findById(id);
 

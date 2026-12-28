@@ -26,6 +26,7 @@ const customerModel = require('../src/models/customer.model');
 const conversationModel = require('../src/models/conversation.model');
 const messageModel = require('../src/models/message.model');
 const prefsModel = require('../src/models/communicationPreference.model');
+const logModel = require('../src/models/automationLog.model');
 const queueModel = require('../src/models/messageQueue.model');
 const aiService = require('../src/services/ai.service');
 const assistantService = require('../src/services/assistant.service');
@@ -58,6 +59,7 @@ beforeEach(() => {
   prefsModel.ensureForCustomer.mockResolvedValue({ opted_out: false, opted_in: true });
   prefsModel.optIn.mockResolvedValue();
   prefsModel.optOut.mockResolvedValue();
+  logModel.record.mockResolvedValue();
   queueModel.enqueue.mockResolvedValue({ id: 200 });
   queueModel.cancelPendingByCustomer.mockResolvedValue();
   aiService.classifyIntent.mockResolvedValue(null); // fuerza fallback a reglas
@@ -285,5 +287,94 @@ describe('messageIntake.service - handleInboundMessage', () => {
     expect(queueModel.enqueue).toHaveBeenCalledWith(
       expect.objectContaining({ customerId: CUSTOMER.id, phone: CUSTOMER.phone })
     );
+  });
+
+  // ---- Modo de atencion por contacto (customers.ai_paused) ----
+  test('modo HUMANO (customer.ai_paused=true) no responde ni encola y registra auto_reply_skipped', async () => {
+    customerModel.findOrCreateByPhone.mockResolvedValueOnce({ ...CUSTOMER, ai_paused: true });
+
+    const result = await handleInboundMessage({
+      isGroup: false,
+      fromMe: false,
+      phone: '51999000111',
+      externalMessageId: 'MSG-PAUSED-1',
+      messageType: 'TEXT',
+      content: 'Hola, quiero una laptop',
+    });
+
+    expect(result.skipped).toBe(false);
+    expect(queueModel.enqueue).not.toHaveBeenCalled();
+    expect(aiService.generateReply).not.toHaveBeenCalled();
+    expect(customerModel.updateClassification).not.toHaveBeenCalled();
+    expect(logModel.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventType: 'auto_reply_skipped',
+        metadata: expect.objectContaining({
+          customerId: CUSTOMER.id,
+          conversationId: CONVERSATION.id,
+        }),
+      })
+    );
+  });
+
+  test('conversacion legado status HUMAN no bloquea la IA si el cliente no tiene ai_paused', async () => {
+    conversationModel.findOrCreateOpenByCustomer.mockResolvedValueOnce({
+      ...CONVERSATION,
+      status: 'HUMAN',
+    });
+
+    await handleInboundMessage({
+      isGroup: false,
+      fromMe: false,
+      phone: '51999000111',
+      externalMessageId: 'MSG-LEGACY-HUMAN-1',
+      messageType: 'TEXT',
+      content: 'Quiero comprar una laptop',
+    });
+
+    expect(customerModel.updateClassification).toHaveBeenCalledWith(
+      CUSTOMER.id,
+      expect.objectContaining({ interestType: 'PRODUCTO' })
+    );
+    expect(queueModel.enqueue).toHaveBeenCalledWith(
+      expect.objectContaining({ customerId: CUSTOMER.id, phone: CUSTOMER.phone })
+    );
+    expect(conversationModel.updateStatus).not.toHaveBeenCalled();
+  });
+
+  test('marcador [ASESOR] se limpia y solo registra sugerencia: no cambia el modo', async () => {
+    aiService.isEnabled.mockReturnValue(true);
+    aiService.generateReply.mockResolvedValue('Te paso con un asesor del equipo [ASESOR]');
+    aiService.splitTransfer.mockReturnValueOnce({
+      text: 'Te paso con un asesor del equipo',
+      transfer: true,
+    });
+
+    await handleInboundMessage({
+      isGroup: false,
+      fromMe: false,
+      phone: '51999000111',
+      externalMessageId: 'MSG-ASESOR-1',
+      messageType: 'TEXT',
+      content: 'Quiero hablar con una persona',
+    });
+
+    expect(aiService.splitTransfer).toHaveBeenCalledWith('Te paso con un asesor del equipo [ASESOR]');
+    expect(queueModel.enqueue).toHaveBeenCalledWith(
+      expect.objectContaining({
+        customerId: CUSTOMER.id,
+        message: 'Te paso con un asesor del equipo',
+      })
+    );
+    expect(conversationModel.updateStatus).not.toHaveBeenCalled();
+    expect(customerModel.update).not.toHaveBeenCalled();
+    expect(logModel.record).toHaveBeenCalledWith(
+      expect.objectContaining({ eventType: 'advisor_suggested' })
+    );
+    const queuedLog = logModel.record.mock.calls
+      .map(([entry]) => entry)
+      .find((entry) => entry.eventType === 'auto_reply_queued');
+    expect(queuedLog).toBeTruthy();
+    expect(queuedLog.message).toMatch(/SUGERENCIA de asesor humano/);
   });
 });

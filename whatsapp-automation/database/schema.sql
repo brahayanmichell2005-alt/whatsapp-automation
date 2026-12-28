@@ -70,6 +70,9 @@ CREATE TABLE IF NOT EXISTS customers (
   -- necesita "123...@lid" para responder; el telefono visible es un LID).
   remote_jid VARCHAR(191),
   status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'BLOCKED', 'ARCHIVED')),
+  -- Modo de atencion por contacto (fuente unica): FALSE = AUTOMATICO (IA),
+  -- TRUE = HUMANO (IA en pausa, atiende el operador).
+  ai_paused BOOLEAN NOT NULL DEFAULT FALSE,
   interest_type TEXT CHECK (interest_type IN ('PRODUCTO', 'SERVICIO', 'INDECISO')),
   interest_level TEXT CHECK (interest_level IN ('BAJO', 'MEDIO', 'ALTO')),
   last_message_at TIMESTAMPTZ,
@@ -79,6 +82,8 @@ CREATE TABLE IF NOT EXISTS customers (
 );
 -- Compatibilidad con bases creadas antes de agregar la columna remote_jid.
 ALTER TABLE customers ADD COLUMN IF NOT EXISTS remote_jid VARCHAR(191);
+-- Modo de atencion por contacto (ver tambien database/attention-mode.sql).
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS ai_paused BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS idx_customers_status ON customers (status);
 CREATE INDEX IF NOT EXISTS idx_customers_interest ON customers (interest_type);
 
