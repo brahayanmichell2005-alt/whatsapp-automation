@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS customers (
   -- Modo de atencion por contacto (fuente unica): FALSE = AUTOMATICO (IA),
   -- TRUE = HUMANO (IA en pausa, atiende el operador).
   ai_paused BOOLEAN NOT NULL DEFAULT FALSE,
+  avatar_url TEXT,
   interest_type TEXT CHECK (interest_type IN ('PRODUCTO', 'SERVICIO', 'INDECISO')),
   interest_level TEXT CHECK (interest_level IN ('BAJO', 'MEDIO', 'ALTO')),
   last_message_at TIMESTAMPTZ,
@@ -84,6 +85,8 @@ CREATE TABLE IF NOT EXISTS customers (
 ALTER TABLE customers ADD COLUMN IF NOT EXISTS remote_jid VARCHAR(191);
 -- Modo de atencion por contacto (ver tambien database/attention-mode.sql).
 ALTER TABLE customers ADD COLUMN IF NOT EXISTS ai_paused BOOLEAN NOT NULL DEFAULT FALSE;
+-- Foto de perfil publica de WhatsApp (ver database/chat-sync.sql).
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS avatar_url TEXT;
 CREATE INDEX IF NOT EXISTS idx_customers_status ON customers (status);
 CREATE INDEX IF NOT EXISTS idx_customers_interest ON customers (interest_type);
 
@@ -104,9 +107,29 @@ CREATE TABLE IF NOT EXISTS whatsapp_sessions (
     CHECK (status IN ('CONNECTED', 'DISCONNECTED')),
   connected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   disconnected_at TIMESTAMPTZ,
+  -- Sincronizacion del historial con Evolution API (ver database/chat-sync.sql).
+  sync_status TEXT NOT NULL DEFAULT 'IDLE',
+  sync_error TEXT,
+  initial_sync_at TIMESTAMPTZ,
+  last_sync_at TIMESTAMPTZ,
+  sync_started_at TIMESTAMPTZ,
+  sync_finished_at TIMESTAMPTZ,
+  sync_cursor JSONB,
+  sync_total_chats INTEGER NOT NULL DEFAULT 0,
+  sync_done_chats INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- Compatibilidad con bases creadas antes de la sincronizacion del chat.
+ALTER TABLE whatsapp_sessions ADD COLUMN IF NOT EXISTS sync_status TEXT NOT NULL DEFAULT 'IDLE';
+ALTER TABLE whatsapp_sessions ADD COLUMN IF NOT EXISTS sync_error TEXT;
+ALTER TABLE whatsapp_sessions ADD COLUMN IF NOT EXISTS initial_sync_at TIMESTAMPTZ;
+ALTER TABLE whatsapp_sessions ADD COLUMN IF NOT EXISTS last_sync_at TIMESTAMPTZ;
+ALTER TABLE whatsapp_sessions ADD COLUMN IF NOT EXISTS sync_started_at TIMESTAMPTZ;
+ALTER TABLE whatsapp_sessions ADD COLUMN IF NOT EXISTS sync_finished_at TIMESTAMPTZ;
+ALTER TABLE whatsapp_sessions ADD COLUMN IF NOT EXISTS sync_cursor JSONB;
+ALTER TABLE whatsapp_sessions ADD COLUMN IF NOT EXISTS sync_total_chats INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE whatsapp_sessions ADD COLUMN IF NOT EXISTS sync_done_chats INTEGER NOT NULL DEFAULT 0;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_whatsapp_sessions_active
   ON whatsapp_sessions ((status))
   WHERE status = 'CONNECTED';
@@ -238,6 +261,7 @@ END $$;
 
 -- Indices de rendimiento (ver tambien database/performance-indexes.sql).
 CREATE INDEX IF NOT EXISTS idx_messages_conversation_id_desc ON messages (conversation_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_conversation_created ON messages (conversation_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_customers_updated_id ON customers (updated_at DESC, id DESC);
 
 -- ---------------------------------------------------------------------

@@ -213,4 +213,150 @@ describe('evolution.service cuando el host de Evolution API no existe', () => {
 
     await expect(service.getAccountInfo()).resolves.toEqual({});
   });
+
+  test('createInstance pide syncFullHistory y respeta settings explicitos', async () => {
+    postMock.mockResolvedValue({ data: { instance: { instanceName: 'whatsapp-bot' } } });
+    const service = require('../src/services/evolution.service');
+
+    await service.createInstance();
+    expect(postMock.mock.calls[0][0]).toBe('/instance/create');
+    expect(postMock.mock.calls[0][1].settings).toEqual({ syncFullHistory: true });
+
+    await service.createInstance({ settings: { syncFullHistory: false, rejectCall: true } });
+    expect(postMock.mock.calls[1][1].settings).toEqual({ syncFullHistory: false, rejectCall: true });
+  });
+
+  test('findChats y findContacts normalizan las formas de respuesta y no mandan timeoutMs en el body', async () => {
+    postMock.mockResolvedValueOnce({ data: { chats: [{ remoteJid: '51999000111@s.whatsapp.net' }] } });
+    const service = require('../src/services/evolution.service');
+
+    const chats = await service.findChats({ timeoutMs: 4500 });
+    expect(chats).toHaveLength(1);
+    expect(postMock).toHaveBeenCalledWith('/chat/findChats/whatsapp-bot', {}, { timeout: 4500 });
+
+    postMock.mockResolvedValueOnce({ data: [{ remoteJid: '51944644742@s.whatsapp.net' }] });
+    await expect(service.findChats()).resolves.toHaveLength(1);
+    expect(postMock).toHaveBeenLastCalledWith('/chat/findChats/whatsapp-bot', {}, { timeout: 20000 });
+
+    postMock.mockResolvedValueOnce({ data: { contacts: [{ remoteJid: '51944644742@s.whatsapp.net', pushName: 'Ana' }] } });
+    const contacts = await service.findContacts({ where: { remoteJid: '51944644742@s.whatsapp.net' } });
+    expect(contacts).toEqual([{ remoteJid: '51944644742@s.whatsapp.net', pushName: 'Ana' }]);
+    expect(postMock).toHaveBeenLastCalledWith(
+      '/chat/findContacts/whatsapp-bot',
+      { where: { remoteJid: '51944644742@s.whatsapp.net' } },
+      { timeout: 20000 }
+    );
+
+    postMock.mockResolvedValueOnce({ data: { records: [{ remoteJid: 'x@s.whatsapp.net' }] } });
+    await expect(service.findContacts()).resolves.toHaveLength(1);
+  });
+
+  test('findMessages pagina por chat, normaliza { messages: { records, total, pages } } y acota el timeout', async () => {
+    postMock.mockResolvedValue({
+      data: {
+        messages: {
+          records: [{ key: { id: 'M1' } }, { key: { id: 'M2' } }],
+          total: '7',
+          pages: '3',
+          currentPage: '2',
+        },
+      },
+    });
+    const service = require('../src/services/evolution.service');
+
+    const res = await service.findMessages('51999000111@s.whatsapp.net', { page: 2, offset: 100, timeoutMs: 99999 });
+    expect(res).toEqual({ records: [{ key: { id: 'M1' } }, { key: { id: 'M2' } }], total: 7, pages: 3, page: 2 });
+    expect(postMock).toHaveBeenCalledWith(
+      '/chat/findMessages/whatsapp-bot',
+      { where: { key: { remoteJid: '51999000111@s.whatsapp.net' } }, page: 2, offset: 100 },
+      { timeout: 30000 }
+    );
+
+    await service.findMessages('51999000111@s.whatsapp.net', { timeoutMs: 100 });
+    expect(postMock.mock.calls[1][2]).toEqual({ timeout: 2000 });
+
+    // offset fuera de rango se acota a 1..200
+    await service.findMessages('51999000111@s.whatsapp.net', { offset: 9999 });
+    expect(postMock.mock.calls[2][1].offset).toBe(200);
+    await service.findMessages('51999000111@s.whatsapp.net', { offset: 0 });
+    expect(postMock.mock.calls[3][1].offset).toBe(50);
+
+    // Sin JID no hay llamada al proveedor.
+    postMock.mockClear();
+    await expect(service.findMessages('')).resolves.toEqual({ records: [], total: 0, pages: 0, page: 1 });
+    expect(postMock).not.toHaveBeenCalled();
+  });
+
+  test('getBase64FromMediaMessage envia la key del mensaje y devuelve la respuesta cruda', async () => {
+    postMock.mockResolvedValue({ data: { base64: 'aGVsbG8=', mimetype: 'image/jpeg' } });
+    const service = require('../src/services/evolution.service');
+    const key = { id: 'M1', remoteJid: '51999000111@s.whatsapp.net', fromMe: true };
+
+    const data = await service.getBase64FromMediaMessage({ key, timeoutMs: 9000 });
+    expect(data).toEqual({ base64: 'aGVsbG8=', mimetype: 'image/jpeg' });
+    expect(postMock).toHaveBeenCalledWith(
+      '/chat/getBase64FromMediaMessage/whatsapp-bot',
+      { message: { key }, convertToMp4: false },
+      { timeout: 9000 }
+    );
+
+    await service.getBase64FromMediaMessage({ key, message: { imageMessage: { mimetype: 'image/jpeg' } } });
+    expect(postMock.mock.calls[1][1].message.message).toEqual({ imageMessage: { mimetype: 'image/jpeg' } });
+
+    postMock.mockClear();
+    await expect(service.getBase64FromMediaMessage({})).resolves.toBeNull();
+    expect(postMock).not.toHaveBeenCalled();
+  });
+
+  test('fetchProfilePicture y fetchProfile son mejor esfuerzo: nunca lanzan', async () => {
+    const service = require('../src/services/evolution.service');
+
+    postMock.mockResolvedValueOnce({ data: { profilePictureUrl: 'https://pps.whatsapp.net/foto.jpg' } });
+    await expect(service.fetchProfilePicture('51999000111@s.whatsapp.net')).resolves.toBe('https://pps.whatsapp.net/foto.jpg');
+    expect(postMock).toHaveBeenCalledWith(
+      '/chat/fetchProfilePictureUrl/whatsapp-bot',
+      { number: '51999000111@s.whatsapp.net' },
+      { timeout: 8000 }
+    );
+
+    postMock.mockResolvedValueOnce({ data: { profilePictureUrl: 'no-es-url' } });
+    await expect(service.fetchProfilePicture('51999000111')).resolves.toBeNull();
+    expect(postMock).toHaveBeenLastCalledWith(
+      '/chat/fetchProfilePictureUrl/whatsapp-bot',
+      { number: '51999000111' },
+      { timeout: 8000 }
+    );
+
+    postMock.mockRejectedValueOnce(new Error('sin foto'));
+    await expect(service.fetchProfilePicture('51999000111')).resolves.toBeNull();
+    await expect(service.fetchProfilePicture('')).resolves.toBeNull();
+
+    postMock.mockResolvedValueOnce({ data: { name: 'Ana', picture: 'https://pps.whatsapp.net/a.jpg' } });
+    const profile = await service.fetchProfile('51944644742');
+    expect(profile).toEqual({ name: 'Ana', picture: 'https://pps.whatsapp.net/a.jpg' });
+    expect(postMock).toHaveBeenLastCalledWith(
+      '/chat/fetchProfile/whatsapp-bot',
+      { number: '51944644742' },
+      { timeout: 8000 }
+    );
+
+    postMock.mockRejectedValueOnce(new Error('no existe'));
+    await expect(service.fetchProfile('51944644742')).resolves.toBeNull();
+  });
+
+  test('setSettings aplica ajustes y devuelve null si la ruta no existe en esa version de Evolution', async () => {
+    const service = require('../src/services/evolution.service');
+
+    postMock.mockResolvedValueOnce({ data: { syncFullHistory: true } });
+    const ok = await service.setSettings({ syncFullHistory: true });
+    expect(ok).toEqual({ syncFullHistory: true });
+    expect(postMock).toHaveBeenCalledWith(
+      '/settings/set/whatsapp-bot',
+      { syncFullHistory: true },
+      { timeout: 8000 }
+    );
+
+    postMock.mockRejectedValueOnce({ response: { status: 404 } });
+    await expect(service.setSettings({ syncFullHistory: true })).resolves.toBeNull();
+  });
 });

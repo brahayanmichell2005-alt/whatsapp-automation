@@ -7,6 +7,7 @@ const router = express.Router();
 const database = require('../config/database');
 const evolutionService = require('../services/evolution.service');
 const whatsappSessionService = require('../services/whatsappSession.service');
+const chatSyncService = require('../services/chatSync.service');
 const logModel = require('../models/automationLog.model');
 const { pool } = require('../config/database');
 const { requireAuth } = require('../middleware/requireAuth');
@@ -28,6 +29,16 @@ router.get('/health', async (req, res) => {
     }
   }
 
+  // Estado (y avance acotado) de la sincronizacion de chats con WhatsApp.
+  let syncState = chatSyncService.idleState();
+  if (databaseOk && synced && synced.session_id) {
+    try {
+      syncState = await chatSyncService.maybeSync(synced, { budgetMs: 4000, source: 'health' });
+    } catch (err) {
+      syncState = chatSyncService.getState(synced);
+    }
+  }
+
   const status = {
     backend: 'UP',
     database: databaseOk ? 'UP' : 'DOWN',
@@ -37,6 +48,7 @@ router.get('/health', async (req, res) => {
     whatsapp_session_active: Boolean(synced && synced.session_id),
     whatsapp_session_id: (synced && synced.session_id) || null,
     whatsapp_account: (synced && synced.account) || null,
+    whatsapp_sync: syncState,
     timestamp: new Date().toISOString(),
   };
 

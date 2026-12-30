@@ -9,6 +9,7 @@ const { validateWebhookPayload } = require('../validators/webhook.validator');
 const messageIntakeService = require('../services/messageIntake.service');
 const evolutionService = require('../services/evolution.service');
 const whatsappSessionService = require('../services/whatsappSession.service');
+const chatSyncService = require('../services/chatSync.service');
 const logModel = require('../models/automationLog.model');
 const logger = require('../utils/logger');
 
@@ -89,6 +90,19 @@ async function receiveWhatsappEvent(req, res) {
           session_status: sessionInfo ? sessionInfo.status : null,
         },
       });
+      // Al quedar CONNECTED se dispara (en segundo plano, con presupuesto
+      // corto) la importacion inicial de chats reales de WhatsApp. Un fallo
+      // aqui nunca bloquea el webhook.
+      if (sessionInfo && sessionInfo.status === 'CONNECTED' && sessionInfo.session_id) {
+        try {
+          await chatSyncService.maybeSync(
+            { id: sessionInfo.session_id, status: 'CONNECTED' },
+            { budgetMs: 6000, source: 'webhook' }
+          );
+        } catch (err) {
+          logger.warn({ err: err.message }, 'No se pudo iniciar la sincronizacion de chats');
+        }
+      }
       return res.status(200).json({ received: true, processed: true, event });
     }
 

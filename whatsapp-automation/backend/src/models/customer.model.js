@@ -91,6 +91,47 @@ async function touchLastMessage(id) {
   await pool.query('UPDATE customers SET last_message_at = NOW() WHERE id = $1', [id]);
 }
 
+// Fecha real del ultimo mensaje (sincronizacion de historial): solo avanza,
+// nunca retrocede si llega un mensaje antiguo despues de uno nuevo.
+async function touchLastMessageAt(id, at) {
+  await pool.query(
+    `UPDATE customers
+        SET last_message_at = GREATEST(COALESCE(last_message_at, $2::timestamptz), $2::timestamptz)
+      WHERE id = $1`,
+    [id, at]
+  );
+}
+
+// Busca un cliente por su JID completo de WhatsApp (chats @lid guardados en
+// remote_jid). Evita duplicar el contacto cuando el proveedor identifica el
+// chat solo con el LID.
+async function findByRemoteJid(remoteJid) {
+  if (!remoteJid) return null;
+  const { rows } = await pool.query('SELECT * FROM customers WHERE remote_jid = $1 LIMIT 1', [remoteJid]);
+  return rows[0] || null;
+}
+
+// Actualiza el perfil publico del contacto (nombre, foto, JID) sin pisar
+// datos utiles ya guardados. `fillName` solo reemplaza nombres vacios o de
+// relleno (misma regla que findOrCreateByPhone).
+async function updateContactProfile(id, {
+  name = null,
+  avatarUrl = null,
+  remoteJid = null,
+  fillName = false,
+} = {}) {
+  const { rows } = await pool.query(
+    `UPDATE customers
+        SET name = CASE WHEN $2::boolean THEN COALESCE($3, name) ELSE name END,
+            avatar_url = COALESCE($4, avatar_url),
+            remote_jid = COALESCE($5, remote_jid)
+      WHERE id = $1
+      RETURNING *`,
+    [id, fillName === true, name || null, avatarUrl || null, remoteJid || null]
+  );
+  return rows[0] || null;
+}
+
 // Avance automatico del embudo: solo aplica si la etapa destino es mayor que
 // la actual. Asi una etapa puesta a mano (o CERRADO) nunca retrocede.
 async function advanceFunnelStage(id, stage) {
@@ -286,6 +327,9 @@ module.exports = {
   setName,
   updateClassification,
   touchLastMessage,
+  touchLastMessageAt,
+  findByRemoteJid,
+  updateContactProfile,
   advanceFunnelStage,
   list,
   count,

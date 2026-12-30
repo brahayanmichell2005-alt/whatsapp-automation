@@ -22,4 +22,7 @@ router.post('/logout', requireAuth, instanceController.logout);
 // POST /api/instance/webhook  -> registra el webhook en Evolution API (recibir mensajes)
 router.post('/webhook', requireAuth, instanceController.setWebhook);
 
+// POST /api/instance/sync   -> sincroniza chats/mensajes reales de WhatsApp bajo demanda
+router.post('/sync', requireAuth, instanceController.syncNow);
+
 module.exports = router;

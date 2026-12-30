@@ -426,6 +426,7 @@
               <input type="search" id="chat-search" placeholder="Buscar conversacion..." autocomplete="off" />
               <span class="chat-account" id="chat-account" title="Cuenta de WhatsApp vinculada"></span>
               <span class="chat-conn" id="chat-conn" title="Estado de WhatsApp">● conectando...</span>
+              <span class="chat-sync" id="chat-sync" hidden title="Sincronización del historial de WhatsApp"></span>
             </div>
             <div class="chat-layout">
               <aside class="chat-list" id="chat-list"></aside>
@@ -464,6 +465,9 @@
                       </div>
                     </div>
                   </div>
+                </div>
+                <div class="chat-history-bar" id="chat-history-bar">
+                  <button type="button" id="chat-load-older" class="chat-load-older" hidden>Cargar mensajes anteriores</button>
                 </div>
                 <div class="chat-messages" id="chat-messages">
                   <p class="chat-empty">Elige una conversacion de la lista.</p>

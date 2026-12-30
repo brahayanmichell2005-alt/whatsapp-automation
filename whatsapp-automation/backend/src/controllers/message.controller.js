@@ -59,6 +59,53 @@ async function list(req, res, next) {
         );
         return res.json(fresh);
       }
+      // Historial paginado del chat en vivo: ?paged=1 (primera carga) y
+      // ?paged=1&before_ts=...&before_id=... (boton "cargar anteriores").
+      // Devuelve { items, hasMore } con los mensajes en orden cronologico.
+      const wantsPaged =
+        req.query.paged === '1' ||
+        req.query.paged === 'true' ||
+        req.query.before_ts !== undefined ||
+        req.query.before_id !== undefined;
+      if (wantsPaged && typeof messageModel.listBefore === 'function') {
+        const beforeTsRaw = req.query.before_ts;
+        const beforeIdRaw = req.query.before_id;
+        const hasTs = beforeTsRaw !== undefined && beforeTsRaw !== null && String(beforeTsRaw).trim() !== '';
+        const hasId = beforeIdRaw !== undefined && beforeIdRaw !== null && String(beforeIdRaw).trim() !== '';
+        if (hasTs !== hasId) {
+          return res.status(400).json({ error: 'before_ts y before_id deben enviarse juntos' });
+        }
+        let beforeTs = null;
+        let beforeId = null;
+        if (hasTs) {
+          const tsDate = new Date(String(beforeTsRaw));
+          if (Number.isNaN(tsDate.getTime())) {
+            return res.status(400).json({ error: 'before_ts debe ser una fecha valida' });
+          }
+          if (!/^\d+$/.test(String(beforeIdRaw).trim())) {
+            return res.status(400).json({ error: 'before_id debe ser un numero entero' });
+          }
+          beforeTs = tsDate.toISOString();
+          beforeId = parseInt(beforeIdRaw, 10);
+        }
+        const safeLimit = Math.min(Math.max(limit, 1), 100);
+        const rows = (await messageModel.listBefore(req.query.conversation_id, {
+          limit: safeLimit,
+          beforeTs,
+          beforeId,
+        })) || [];
+        const items = rows.slice().reverse();
+        let hasMore;
+        if (hasTs) {
+          hasMore = rows.length >= safeLimit;
+        } else if (typeof messageModel.countByConversation === 'function') {
+          const total = await messageModel.countByConversation(req.query.conversation_id);
+          hasMore = Number(total) > items.length;
+        } else {
+          hasMore = rows.length >= safeLimit;
+        }
+        return res.json({ items, hasMore });
+      }
       const messages = await messageModel.listByConversation(req.query.conversation_id, {
         limit,
         offset,
@@ -521,17 +568,85 @@ function contentDisposition(req, message) {
   return `attachment; filename="${base}"`;
 }
 
+// Interpreta la respuesta de /chat/getBase64FromMediaMessage de Evolution
+// (base64 string con o sin prefijo data:, Buffer o arreglo de bytes).
+function parseEvolutionMedia(data) {
+  if (!data || typeof data !== 'object') return null;
+  const raw = data.base64 || data.buffer || (data.data && data.data.base64) || null;
+  if (!raw) return null;
+  if (Buffer.isBuffer(raw)) return raw.length ? raw : null;
+  if (Array.isArray(raw)) {
+    try {
+      const buf = Buffer.from(raw);
+      return buf.length ? buf : null;
+    } catch (err) {
+      return null;
+    }
+  }
+  if (typeof raw === 'string') {
+    const base64 = raw.includes(',') ? raw.slice(raw.indexOf(',') + 1) : raw;
+    try {
+      const buf = Buffer.from(base64, 'base64');
+      return buf.length ? buf : null;
+    } catch (err) {
+      return null;
+    }
+  }
+  return null;
+}
+
+// Ultimo recurso para mensajes importados sin bytes ni CDN vigente: pide a
+// Evolution que desencripte el archivo con la sesion viva. Todo va con guards
+// porque en pruebas/entornos sin algun modelo la funcion simplemente no aplica.
+async function fetchMediaFromEvolution(messageId, mediaRow, kind) {
+  if (typeof evolutionService.getBase64FromMediaMessage !== 'function') return null;
+  if (typeof messageModel.findById !== 'function') return null;
+  if (typeof conversationModel.findById !== 'function' || typeof customerModel.findById !== 'function') return null;
+  const msg = await messageModel.findById(messageId);
+  if (!msg || !msg.external_message_id) return null;
+  const conversation = await conversationModel.findById(msg.conversation_id);
+  if (!conversation) return null;
+  const customer = await customerModel.findById(conversation.customer_id);
+  if (!customer) return null;
+  const digits = String(customer.phone || '').replace(/\D/g, '');
+  const remoteJid = customer.remote_jid || (digits ? `${digits}@s.whatsapp.net` : null);
+  if (!remoteJid) return null;
+  try {
+    const data = await evolutionService.getBase64FromMediaMessage({
+      key: {
+        id: msg.external_message_id,
+        remoteJid,
+        fromMe: msg.direction === 'OUTBOUND',
+      },
+      timeoutMs: 15000,
+    });
+    const buffer = parseEvolutionMedia(data);
+    if (!buffer) return null;
+    return {
+      buffer,
+      mimetype: (data && data.mimetype) || mediaRow.media_mime || MIME_BY_KIND[kind] || null,
+    };
+  } catch (err) {
+    return null;
+  }
+}
+
 async function media(req, res, next) {
   try {
     const message = await messageModel.getMediaData(req.params.id);
-    if (!message || (!message.media_data && !message.media_url)) {
+    if (!message) {
+      return res.status(404).json({ error: 'El mensaje no tiene archivo multimedia' });
+    }
+    const kind = String(message.media_kind || '').toUpperCase();
+    const isMedia = Object.prototype.hasOwnProperty.call(MIME_BY_KIND, kind);
+    // Mensajes importados sin descarga guardan media_kind/media_mime pero no
+    // media_url: tambien son archivos multimedia y se intenta el fallback.
+    if (!message.media_data && !message.media_url && !isMedia) {
       return res.status(404).json({ error: 'El mensaje no tiene archivo multimedia' });
     }
 
-    // 1) Bytes guardados en llegada: siempre disponibles, sin depender del CDN.
-    if (message.media_data) {
-      const bytes = Buffer.from(message.media_data);
-      res.setHeader('Content-Type', message.media_mime || MIME_BY_KIND[message.media_kind] || 'application/octet-stream');
+    const sendBytes = (bytes, mime) => {
+      res.setHeader('Content-Type', mime || message.media_mime || MIME_BY_KIND[kind] || 'application/octet-stream');
       // must-revalidate: los bytes de la BD no cambian, pero si un dia quedara
       // una entrada corrupta en cache, el navegador la refresca en vez de
       // quedarse 24 h mostrando basura.
@@ -539,25 +654,51 @@ async function media(req, res, next) {
       res.setHeader('Content-Disposition', contentDisposition(req, message));
       res.setHeader('Content-Length', bytes.length);
       return res.send(bytes);
+    };
+
+    const autoCache = async (buffer, mime) => {
+      if (typeof messageModel.cacheMediaData !== 'function') return;
+      try {
+        await messageModel.cacheMediaData(req.params.id, buffer, mime || message.media_mime || null);
+      } catch (err) {
+        /* el auto-cache nunca rompe la respuesta */
+      }
+    };
+
+    // 1) Bytes guardados en llegada/sincronizacion: siempre disponibles.
+    if (message.media_data) {
+      return sendBytes(Buffer.from(message.media_data));
     }
 
     // 2) Mensajes anteriores al almacenamiento: descifrar del CDN si aun vive.
-    const decrypted = await mediaService.decryptMedia({
-      kind: message.media_kind || 'IMAGE',
-      url: message.media_url,
-      mediaKey: message.media_key,
-    });
-    if (!decrypted) {
+    if (message.media_url) {
+      const decrypted = await mediaService.decryptMedia({
+        kind: message.media_kind || 'IMAGE',
+        url: message.media_url,
+        mediaKey: message.media_key,
+      });
+      if (decrypted && Buffer.isBuffer(decrypted.buffer) && decrypted.buffer.length) {
+        // Auto-cache: la primera vez que el panel descarga del CDN, los bytes
+        // quedan en la BD. Asi el archivo sigue visible aunque la URL expire.
+        await autoCache(decrypted.buffer, message.media_mime);
+        return sendBytes(decrypted.buffer);
+      }
+    }
+
+    // 3) Fallback: pedir el archivo a Evolution con la sesion viva (mensajes
+    //    importados sin bytes y con CDN vencido o sin URL).
+    if (isMedia) {
+      const fetched = await fetchMediaFromEvolution(req.params.id, message, kind);
+      if (fetched && fetched.buffer && fetched.buffer.length) {
+        await autoCache(fetched.buffer, fetched.mimetype);
+        return sendBytes(fetched.buffer, fetched.mimetype);
+      }
+    }
+
+    if (message.media_url) {
       return res.status(410).json({ error: 'Archivo no disponible (la URL de WhatsApp ya vencio)' });
     }
-    res.setHeader('Content-Type', message.media_mime || MIME_BY_KIND[message.media_kind] || 'application/octet-stream');
-    res.setHeader('Cache-Control', 'private, max-age=3600, must-revalidate');
-    res.setHeader('Content-Disposition', contentDisposition(req, message));
-    // Auto-cache: la primera vez que el panel descarga del CDN, los bytes
-    // quedan en la BD. Asi el sticker/foto/audio/documento sigue visible
-    // incluso cuando la URL de WhatsApp expire (dias despues).
-    messageModel.cacheMediaData(req.params.id, decrypted.buffer, message.media_mime);
-    res.send(decrypted.buffer);
+    return res.status(404).json({ error: 'El archivo multimedia no esta disponible en WhatsApp' });
   } catch (err) {
     next(err);
   }

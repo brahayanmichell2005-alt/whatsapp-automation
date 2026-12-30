@@ -4,6 +4,7 @@
 
 const evolutionService = require('../services/evolution.service');
 const whatsappSessionService = require('../services/whatsappSession.service');
+const chatSyncService = require('../services/chatSync.service');
 const logModel = require('../models/automationLog.model');
 const logger = require('../utils/logger');
 
@@ -13,7 +14,10 @@ async function getStatus(req, res, next) {
     // Refleja el estado real en la sesion persistida y devuelve cuenta/sesion
     // activa para que el panel sepa que chats puede mostrar.
     const synced = await whatsappSessionService.syncConnection(status);
-    res.json(synced);
+    // Avanza la sincronizacion de chats (importacion inicial o incremental)
+    // dentro del presupuesto de esta invocacion serverless.
+    const sync = await chatSyncService.maybeSync(synced, { budgetMs: 6000, source: 'status' });
+    res.json({ ...synced, sync });
   } catch (err) {
     next(err);
   }
@@ -56,6 +60,12 @@ async function getQrCode(req, res, next) {
     // sesion activa y se devuelve la cuenta para que el panel cargue los chats.
     if (data && data.status === 'CONNECTED') {
       data = await whatsappSessionService.syncConnection({ ...data, status: 'CONNECTED' });
+      // Al conectar por QR se importan los chats reales de la cuenta.
+      const sync = await chatSyncService.maybeSync(
+        { id: data.session_id, status: 'CONNECTED' },
+        { budgetMs: 6000, source: 'qrcode' }
+      );
+      data = { ...data, sync };
     } else if (data && data.status === 'DISCONNECTED') {
       data = await whatsappSessionService.syncConnection({ ...data, status: 'DISCONNECTED' });
     }
@@ -95,6 +105,37 @@ async function logout(req, res, next) {
   }
 }
 
+// Sincronizacion manual bajo demanda (POST /api/instance/sync). Fuerza un
+// pase aunque el automatico haya corrido hace menos de 60 s; sigue respetando
+// el lock (si ya hay una sincronizacion en curso devuelve su estado).
+async function syncNow(req, res, next) {
+  try {
+    const status = await evolutionService.checkConnection({ fresh: true });
+    const synced = await whatsappSessionService.syncConnection(status);
+    if (!synced || synced.status !== 'CONNECTED' || !synced.session_id) {
+      return res.status(409).json({
+        error: 'WhatsApp no esta conectado: vincula la cuenta antes de sincronizar',
+        sync: chatSyncService.idleState(),
+      });
+    }
+    const budgetRaw = parseInt(req.body && req.body.budgetMs, 10);
+    const budgetMs = Number.isFinite(budgetRaw) ? Math.min(Math.max(budgetRaw, 3000), 45000) : 25000;
+    const sync = await chatSyncService.syncNow(
+      { id: synced.session_id, status: 'CONNECTED' },
+      {
+        mode: req.body && (req.body.mode === 'initial' || req.body.mode === 'incremental') ? req.body.mode : undefined,
+        budgetMs,
+        maxChats: req.body && req.body.maxChats,
+        maxMessagesPerChat: req.body && req.body.maxMessagesPerChat,
+        source: 'manual',
+      }
+    );
+    res.json({ ok: true, sync });
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function setWebhook(req, res, next) {
   try {
     // Si no hay WEBHOOK_URL en el entorno, se deduce del host desde el que se usa el panel.
@@ -106,4 +147,4 @@ async function setWebhook(req, res, next) {
   }
 }
 
-module.exports = { getStatus, createInstance, getQrCode, logout, setWebhook };
+module.exports = { getStatus, createInstance, getQrCode, logout, setWebhook, syncNow };

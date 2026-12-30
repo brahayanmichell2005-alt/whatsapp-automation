@@ -299,6 +299,9 @@ async function createInstance(extra = {}) {
     integration: 'WHATSAPP-BAILEYS',
     qrcode: true,
     ...extra,
+    // Pide a Baileys que sincronice el historial completo al vincular. Va
+    // despues de ...extra para que no se pierda, pero respeta settings propios.
+    settings: { syncFullHistory: true, ...((extra && extra.settings) || {}) },
   };
   const webhook = webhookConfig();
   if (webhook) body.webhook = webhook;
@@ -658,6 +661,162 @@ async function findContactName(phoneOrJid) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Sincronizacion con WhatsApp real (Chat en Vivo)
+// Evolution API v2 expone el historial de la instancia mediante /chat/find*.
+// Todas normalizan las distintas formas de respuesta (array directo,
+// {records}, {messages:{records}}, {contacts}/{chats}) y lanzan serviceError
+// si el proveedor falla, para que el sincronizador lo registre y reintente.
+// ---------------------------------------------------------------------------
+function normalizeList(data, keys = []) {
+  if (Array.isArray(data)) return data;
+  if (!data || typeof data !== 'object') return [];
+  for (const key of keys) {
+    if (Array.isArray(data[key])) return data[key];
+  }
+  if (Array.isArray(data.records)) return data.records;
+  if (Array.isArray(data.data)) return data.data;
+  return [];
+}
+
+function optionTimeout(options, fallback = 20000, max = 30000) {
+  const n = parseInt(options && options.timeoutMs, 10);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(Math.max(n, 2000), max);
+}
+
+async function findChats(options = {}) {
+  const baseURL = await requireConfig();
+  try {
+    const { timeoutMs: _timeoutMs, ...body } = options && typeof options === 'object' ? options : {};
+    const { data } = await client(baseURL).post(
+      `/chat/findChats/${encodeURIComponent(instanceName())}`,
+      body,
+      { timeout: optionTimeout(options, 20000) }
+    );
+    return normalizeList(data, ['chats', 'records']);
+  } catch (err) {
+    throw serviceError('listar chats', err, baseURL);
+  }
+}
+
+async function findContacts(options = {}) {
+  const baseURL = await requireConfig();
+  try {
+    const { timeoutMs: _timeoutMs, ...body } = options && typeof options === 'object' ? options : {};
+    const { data } = await client(baseURL).post(
+      `/chat/findContacts/${encodeURIComponent(instanceName())}`,
+      body,
+      { timeout: optionTimeout(options, 20000) }
+    );
+    return normalizeList(data, ['contacts', 'records']);
+  } catch (err) {
+    throw serviceError('listar contactos', err, baseURL);
+  }
+}
+
+async function findMessages(remoteJid, options = {}) {
+  const baseURL = await requireConfig();
+  const jid = String(remoteJid || '').trim();
+  if (!jid) return { records: [], total: 0, pages: 0, page: 1 };
+  const page = Math.max(parseInt(options.page, 10) || 1, 1);
+  const offset = Math.min(Math.max(parseInt(options.offset, 10) || 50, 1), 200);
+  try {
+    const { data } = await client(baseURL).post(
+      `/chat/findMessages/${encodeURIComponent(instanceName())}`,
+      { where: { key: { remoteJid: jid } }, page, offset },
+      { timeout: optionTimeout(options, 25000, 30000) }
+    );
+    const root = (data && data.messages) || data || {};
+    const records = Array.isArray(data)
+      ? data
+      : Array.isArray(root.records)
+        ? root.records
+        : normalizeList(data, ['messages', 'records']);
+    return {
+      records,
+      total: Number(root.total) || records.length,
+      pages: Number(root.pages) || 1,
+      page: Number(root.currentPage || root.page) || page,
+    };
+  } catch (err) {
+    throw serviceError('listar mensajes', err, baseURL);
+  }
+}
+
+// Archivo multimedia historico en base64: Evolution lo desencripta con la
+// sesion viva de Baileys. Puede fallar (400) si el archivo ya no existe en
+// el telefono; el llamador lo trata como "media no disponible".
+async function getBase64FromMediaMessage({ key, message, timeoutMs } = {}) {
+  const baseURL = await requireConfig();
+  if (!key || !key.id) return null;
+  try {
+    const body = { message: { key, ...(message ? { message } : {}) }, convertToMp4: false };
+    const { data } = await client(baseURL).post(
+      `/chat/getBase64FromMediaMessage/${encodeURIComponent(instanceName())}`,
+      body,
+      { timeout: optionTimeout({ timeoutMs }, 25000, 30000) }
+    );
+    return data || null;
+  } catch (err) {
+    throw serviceError('descargar archivo multimedia', err, baseURL);
+  }
+}
+
+// Foto de perfil publica del contacto (mejor esfuerzo: nunca lanza).
+async function fetchProfilePicture(number) {
+  const raw = String(number || '').trim();
+  if (!raw) return null;
+  try {
+    const baseURL = await requireConfig();
+    const target = raw.includes('@') ? raw : digitsOnly(raw);
+    const { data } = await client(baseURL).post(
+      `/chat/fetchProfilePictureUrl/${encodeURIComponent(instanceName())}`,
+      { number: target },
+      { timeout: 8000 }
+    );
+    const url = data && (data.profilePictureUrl || data.picture || data.url);
+    return typeof url === 'string' && /^https?:\/\//i.test(url) ? url : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+// Perfil publico (nombre, foto, estado) de un numero (mejor esfuerzo).
+async function fetchProfile(number) {
+  const raw = String(number || '').trim();
+  if (!raw) return null;
+  try {
+    const baseURL = await requireConfig();
+    const target = raw.includes('@') ? raw : digitsOnly(raw);
+    const { data } = await client(baseURL).post(
+      `/chat/fetchProfile/${encodeURIComponent(instanceName())}`,
+      { number: target },
+      { timeout: 8000 }
+    );
+    return data || null;
+  } catch (err) {
+    return null;
+  }
+}
+
+// Ajustes de la instancia (p. ej. syncFullHistory en instancias ya creadas).
+// Mejor esfuerzo: algunas versiones de Evolution no traen la ruta.
+async function setSettings(settings = {}) {
+  const baseURL = await requireConfig();
+  try {
+    const { data } = await client(baseURL).post(
+      `/settings/set/${encodeURIComponent(instanceName())}`,
+      settings && typeof settings === 'object' ? settings : {},
+      { timeout: 8000 }
+    );
+    return data;
+  } catch (err) {
+    logger.warn({ err: err.message }, 'No se pudieron aplicar los ajustes de la instancia en Evolution API');
+    return null;
+  }
+}
+
 // Borra un mensaje enviado por el bot para todos en WhatsApp (delete for
 // everyone). Evolution API expone esto segun la version/edicion:
 // se prueban todas las variantes conocidas y se informa si ninguna
@@ -704,6 +863,13 @@ module.exports = {
   sendPollMessage,
   sendEventMessage,
   findContactName,
+  findChats,
+  findContacts,
+  findMessages,
+  getBase64FromMediaMessage,
+  fetchProfilePicture,
+  fetchProfile,
+  setSettings,
   revokeMessage,
   mapConnectionStatus,
   getBaseUrl,

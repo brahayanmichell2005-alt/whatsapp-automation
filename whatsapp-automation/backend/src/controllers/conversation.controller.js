@@ -21,8 +21,9 @@ async function list(req, res, next) {
     let conversations;
     if (req.query.view === 'chat') {
       const session = await whatsappSessionService.getLiveSession();
+      const search = String(req.query.search || '').trim().slice(0, 120);
       conversations = session
-        ? await conversationModel.listForChat({ limit, offset, sessionId: session.id })
+        ? await conversationModel.listForChat({ limit, offset, sessionId: session.id, search })
         : [];
     } else {
       conversations = await conversationModel.list({ status, limit, offset });

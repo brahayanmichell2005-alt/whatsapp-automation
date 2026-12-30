@@ -77,7 +77,16 @@ async function apiFetch(path, options = {}) {
     // 429: el backend responde JSON con el mensaje de espera; si el cuerpo no
     // trae texto (p. ej. un proxy), se muestra un mensaje claro igualmente.
     if (res.status === 429 && !body.error) {
-      throw new Error('Demasiadas solicitudes. Espera un momento e inténtalo de nuevo.');
+      const err = new Error('Demasiadas solicitudes. Espera un momento e inténtalo de nuevo.');
+      err.status = res.status;
+      throw err;
+    }
+    // 409: conflicto de sesion (la conversacion pertenece a una sesion cerrada);
+    // se conserva el codigo HTTP para reaccionar sin depender del texto.
+    if (res.status === 409) {
+      const conflict = new Error(body.error || `Error ${res.status}`);
+      conflict.status = 409;
+      throw conflict;
     }
     throw new Error(body.error || `Error ${res.status}`);
   }
@@ -164,6 +173,7 @@ async function fetchHealth() {
       session_active: data.whatsapp_session_active,
       session_id: data.whatsapp_session_id || null,
       account: data.whatsapp_account || null,
+      sync: data.whatsapp_sync || null,
     });
   } catch (err) {
     updateBadge('backend', false);
@@ -193,6 +203,9 @@ let waConnected = false;
 let waEverConnected = false; // la UI del chat puede tener datos de una sesion
 let waSessionId = null;
 let waAccount = null;
+// Estado de la sincronizacion de chats con WhatsApp (lo reporta el backend en
+// /health, /instance/status y /instance/qrcode).
+let waSync = null;
 
 function normalizeWhatsappStatus(value) {
   const raw = String(value || '').toUpperCase();
@@ -226,6 +239,47 @@ function updateChatConnUi() {
     const label = whatsappAccountLabel(waAccount);
     chatAccount.textContent = waConnected && label ? `📱 ${label}` : '';
   }
+  updateChatSyncUi();
+}
+
+// Pildora de estado de la importacion/sincronizacion del historial real de
+// WhatsApp en la barra del chat.
+function updateChatSyncUi() {
+  const el = document.getElementById('chat-sync');
+  if (!el) return;
+  if (!waConnected) {
+    el.hidden = true;
+    el.textContent = '';
+    el.className = 'chat-sync';
+    el.title = '';
+    return;
+  }
+  const s = waSync || {};
+  const status = String(s.status || '').toUpperCase();
+  const total = Number(s.total_chats) || 0;
+  const done = Number(s.done_chats) || 0;
+  el.title = s.error || '';
+  if (status === 'RUNNING') {
+    el.hidden = false;
+    el.className = 'chat-sync wait';
+    el.textContent = total > 0 ? `⟳ Sincronizando ${done}/${total}` : '⟳ Sincronizando…';
+  } else if (status === 'PARTIAL') {
+    el.hidden = false;
+    el.className = 'chat-sync wait';
+    el.textContent = total > 0 ? `⟳ Sincronización parcial ${done}/${total}` : '⟳ Sincronización parcial';
+  } else if (status === 'ERROR') {
+    el.hidden = false;
+    el.className = 'chat-sync err';
+    el.textContent = '⚠ Error de sincronización';
+  } else if (status === 'DONE') {
+    el.hidden = false;
+    el.className = 'chat-sync ok';
+    el.textContent = '✓ Sincronizado';
+  } else {
+    el.hidden = true;
+    el.textContent = '';
+    el.className = 'chat-sync';
+  }
 }
 
 // Acepta un string ('CONNECTED', ...) o un objeto { status, account,
@@ -247,6 +301,7 @@ function updateWhatsappBadge(rawStatusOrObj) {
 
   // Cuenta vinculada (telefono/nombre de perfil) en el sistema y en el chat.
   if (info.account !== undefined) waAccount = info.account || null;
+  if (info.sync !== undefined) waSync = info.sync || null;
   const accountText = whatsappAccountLabel(waAccount);
   const phoneNote = document.getElementById('wa-phone-note');
   if (phoneNote) {
@@ -306,6 +361,7 @@ function updateWhatsappBadge(rawStatusOrObj) {
     }
   } else {
     waSessionId = null;
+    waSync = null;
     const shouldReset = rawStatus !== 'CONNECTING'
       && !info.preserveChat
       && (wasConnected || waEverConnected);
@@ -796,6 +852,13 @@ const chatState = {
   modeSeq: 0,
   modeOverrides: {}, // { [customerId]: { paused, seq, pending } }
   listRequestId: 0,
+  // Conversacion abierta (aunque el filtro de busqueda la oculte de la lista).
+  activeConv: null,
+  // Paginacion del historial hacia atras (boton "cargar anteriores").
+  hasMoreHistory: false,
+  oldestTs: null,
+  oldestId: null,
+  loadingOlder: false,
 };
 
 // URL del archivo (almacenado en BD o CDN) para <img>/<audio>: no pueden
@@ -813,7 +876,11 @@ function chatMediaUrl(m, download = false) {
 // ademas su propio Content-Disposition.
 const MEDIA_EXT = { IMAGE: 'jpg', VIDEO: 'mp4', AUDIO: 'ogg' };
 function chatMediaName(m, kind) {
-  const conv = (chatState.conversations || []).find((c) => Number(c.id) === Number(m.conversation_id));
+  const conv =
+    (chatState.conversations || []).find((c) => Number(c.id) === Number(m.conversation_id)) ||
+    (chatState.activeConv && Number(chatState.activeConv.id) === Number(m.conversation_id)
+      ? chatState.activeConv
+      : null);
   const cliente =
     String((conv && (conv.customer_name || conv.customer_phone)) || 'cliente')
       .normalize('NFD')
@@ -990,6 +1057,29 @@ function chatNombre(c) {
   return c.customer_name || c.customer_phone || `Cliente ${c.customer_id}`;
 }
 
+// Avatar de la conversacion: foto publica de WhatsApp si el proveedor la dio
+// (cae a las iniciales si la imagen no carga) o iniciales del contacto.
+function chatAvatarHtml(c) {
+  const nombre = chatNombre(c);
+  const initial =
+    String(nombre)
+      .replace(/[^\p{L}\p{N}]/gu, '')
+      .charAt(0)
+      .toUpperCase() || '?';
+  const url = String((c && c.customer_avatar_url) || '').trim();
+  const hasImg = /^https?:\/\//i.test(url);
+  const img = hasImg
+    ? `<img class="chat-avatar-img" src="${esc(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" data-avatar="1" />`
+    : '';
+  return `<span class="chat-avatar${hasImg ? ' has-img' : ''}"><span class="chat-avatar-ini">${esc(initial)}</span>${img}</span>`;
+}
+
+function updateDocumentTitle() {
+  const total = Object.values(chatState.unread).reduce((a, b) => a + Number(b || 0), 0);
+  const base = 'WhatsApp Pro - Automation Suite';
+  document.title = total > 0 ? `(${total > 99 ? '99+' : total}) ${base}` : base;
+}
+
 function updateUnreadBadge() {
   const badge = document.getElementById('chat-unread-badge');
   if (!badge) return;
@@ -999,6 +1089,55 @@ function updateUnreadBadge() {
     badge.hidden = false;
   } else {
     badge.hidden = true;
+  }
+  updateDocumentTitle();
+}
+
+// Notificaciones de mensajes nuevos: respeta el silencio por chat
+// (wa_chat_muted) y usa la Notification API si la pestana no esta visible;
+// si no hay permiso o el navegador no la soporta, cae a un toast del panel.
+function notifyIncomingMessage(text, title, opts = {}) {
+  const convId = opts.conversationId ? Number(opts.conversationId) : null;
+  if (convId) {
+    try {
+      const muted = chatMutedMap();
+      if (muted && (muted[convId] || muted[String(convId)])) return;
+    } catch (err) {
+      /* sin mapa de silencio: se notifica igual */
+    }
+  }
+  const heading = title || 'Nuevo mensaje de WhatsApp';
+  const body = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+  const background = document.hidden || !document.hasFocus();
+  if (background && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    try {
+      const n = new Notification(heading, { body, tag: `wa-chat-${convId || 'nuevo'}` });
+      n.onclick = () => {
+        try {
+          window.focus();
+          if (convId) openChat(convId);
+        } catch (err) {
+          /* ignorar */
+        }
+        n.close();
+      };
+      return;
+    } catch (err) {
+      /* cae al toast */
+    }
+  }
+  if (!background && convId && chatState.conversationId === convId) return;
+  chatToast(`🔔 ${heading}${body ? `: ${body}` : ''}`, 'success');
+}
+
+async function ensureNotificationPermission() {
+  try {
+    if (typeof Notification === 'undefined') return;
+    if (Notification.permission === 'default') {
+      await Notification.requestPermission();
+    }
+  } catch (err) {
+    /* sin permiso: el toast del panel sigue funcionando */
   }
 }
 
@@ -1042,6 +1181,12 @@ function resetChatForDisconnected() {
   chatState.sending = false;
   chatState.filter = '';
   chatState.listRequestId += 1;
+  chatState.activeConv = null;
+  chatState.hasMoreHistory = false;
+  chatState.oldestTs = null;
+  chatState.oldestId = null;
+  chatState.loadingOlder = false;
+  waSync = null;
   const search = document.getElementById('chat-search');
   if (search) search.value = '';
   const listEl = document.getElementById('chat-list');
@@ -1069,8 +1214,31 @@ function resetChatForDisconnected() {
   const mode = document.getElementById('chat-mode');
   if (mode) mode.value = 'AUTO';
   updateUnreadBadge();
+  updateHistoryBar();
+  updateChatConnUi();
   setChatComposerEnabled(false);
   setWaMessage('Sin sesión de WhatsApp. Pulsa "Generar código QR" y escanea desde WhatsApp > Dispositivos vinculados.');
+}
+
+// El backend respondio 409: la conversacion pertenece a una sesion cerrada.
+// Se apaga el chat en vivo igual que al desconectar y se reconcilia el estado.
+function handleChatSessionConflict() {
+  waConnected = false;
+  waEverConnected = false;
+  waSessionId = null;
+  waAccount = null;
+  resetChatForDisconnected();
+  fetchHealth();
+}
+
+// Muestra/oculta el boton "cargar mensajes anteriores" segun la paginacion.
+function updateHistoryBar() {
+  const btn = document.getElementById('chat-load-older');
+  if (!btn) return;
+  const show = Boolean(waConnected && chatState.conversationId && chatState.hasMoreHistory);
+  btn.hidden = !show;
+  btn.disabled = !show || chatState.loadingOlder;
+  btn.textContent = chatState.loadingOlder ? 'Cargando mensajes anteriores…' : 'Cargar mensajes anteriores';
 }
 
 // Transicion a CONECTADO: recarga los chats de la cuenta vinculada y
@@ -1095,20 +1263,23 @@ async function loadChatList() {
   const requestId = ++chatState.listRequestId;
   const seqAtStart = chatState.modeSeq;
   try {
-    const conversations = await apiFetch('/api/conversations?view=chat&limit=50');
+    // Busqueda en el servidor: nombre, telefono, JID o contenido de mensajes
+    // de toda la sesion (no solo de las conversaciones ya cargadas).
+    const filtro = String(chatState.filter || '').trim();
+    const params = new URLSearchParams({ view: 'chat', limit: '50' });
+    if (filtro) params.set('search', filtro);
+    const conversations = await apiFetch(`/api/conversations?${params.toString()}`);
     // Descarta respuestas viejas si ya se pidio otra lista despues (o si la
     // sesion se desconecto mientras la peticion estaba en vuelo).
     if (requestId !== chatState.listRequestId || !waConnected) return;
-    chatState.conversations = applyAttentionModeOverrides(conversations || [], seqAtStart);
-    const filtro = chatState.filter.trim().toLowerCase();
-    const visibles = chatState.conversations.filter((c) => {
-      if (!filtro) return true;
-      const nombre = String(chatNombre(c)).toLowerCase();
-      const prev = String(c.last_message_preview || '').toLowerCase();
-      return nombre.includes(filtro) || prev.includes(filtro);
-    });
+    chatState.conversations = applyAttentionModeOverrides(
+      Array.isArray(conversations) ? conversations : [],
+      seqAtStart
+    );
+    const abierta = chatState.conversations.find((c) => c.id === chatState.conversationId);
+    if (abierta) chatState.activeConv = abierta;
     listEl.innerHTML =
-      visibles
+      chatState.conversations
         .map((c) => {
           const nombre = chatNombre(c);
           const prev = String(c.last_message_preview || '')
@@ -1121,16 +1292,30 @@ async function loadChatList() {
           const pin = c.pinned ? '<span class="chat-item-pin" title="Anclada">📌</span>' : '';
           const hora = fmtTime(c.last_message_at);
           return `<div class="chat-item${activa}" data-chat="${esc(c.id)}">
-            <div class="chat-item-top"><span class="chat-item-name">${pin}${esc(nombre)}</span><span class="chat-item-hora">${esc(hora)}</span></div>
-            <div class="chat-item-bottom"><span class="chat-item-preview">${esc(stageEmoji)} ${esc(prev || 'Sin mensajes')}</span>${unread > 0 ? `<span class="chat-unread">${unread > 9 ? '9+' : unread}</span>` : ''}<span class="chat-item-modo">${modo}</span></div>
+            ${chatAvatarHtml(c)}
+            <div class="chat-item-body">
+              <div class="chat-item-top"><span class="chat-item-name">${pin}${esc(nombre)}</span><span class="chat-item-hora">${esc(hora)}</span></div>
+              <div class="chat-item-bottom"><span class="chat-item-preview">${esc(stageEmoji)} ${esc(prev || 'Sin mensajes')}</span>${unread > 0 ? `<span class="chat-unread">${unread > 9 ? '9+' : unread}</span>` : ''}<span class="chat-item-modo">${modo}</span></div>
+            </div>
           </div>`;
         })
         .join('') || `<p class="chat-empty">${filtro ? 'Sin resultados.' : 'Sin conversaciones todavía.'}</p>`;
     listEl.querySelectorAll('[data-chat]').forEach((el) => {
       el.addEventListener('click', () => openChat(Number(el.dataset.chat)));
     });
-    // Detectar actividad nueva en conversaciones NO abiertas: si la hora del
-    // ultimo mensaje cambio respecto a lo ya visto, suma al no-leido.
+    listEl.querySelectorAll('img[data-avatar]').forEach((img) => {
+      img.addEventListener('error', () => {
+        const box = img.closest('.chat-avatar');
+        if (box) {
+          box.classList.remove('has-img');
+          box.classList.add('is-broken');
+        }
+        img.remove();
+      });
+    });
+    // Actividad nueva en conversaciones NO abiertas: solo los mensajes
+    // ENTRANTES (last_message_direction === 'INBOUND') suman al no-leido y
+    // disparan notificacion.
     for (const c of chatState.conversations) {
       const last = c.last_message_at || '';
       const seen = chatState.lastSeenAt[c.id];
@@ -1138,14 +1323,23 @@ async function loadChatList() {
         chatState.lastSeenAt[c.id] = last;
         continue;
       }
-      if (seen && last && last !== seen) {
+      if (seen && last && last !== seen && c.last_message_direction === 'INBOUND') {
         chatState.unread[c.id] = (chatState.unread[c.id] || 0) + 1;
+        notifyIncomingMessage(
+          c.last_message_preview || 'Nuevo mensaje',
+          `Mensaje de ${chatNombre(c)}`,
+          { conversationId: c.id }
+        );
       }
       if (last) chatState.lastSeenAt[c.id] = last;
     }
     updateUnreadBadge();
     syncChatMode();
   } catch (err) {
+    if (err && err.status === 409) {
+      handleChatSessionConflict();
+      return;
+    }
     if (!waConnected) return;
     listEl.innerHTML = `<p class="chat-empty">Error: ${esc(err.message)}</p>`;
   }
@@ -1155,7 +1349,7 @@ async function loadChatList() {
 // selector del chat, en la casilla del CRM y en el icono de la lista. Unica
 // fuente de verdad: el cliente, no conversations.status.
 function syncChatMode() {
-  const conv = chatState.conversations.find((c) => c.id === chatState.conversationId);
+  const conv = chatConv();
   const paused = !!(conv && conv.customer_ai_paused === true);
   const sel = document.getElementById('chat-mode');
   if (sel) {
@@ -1182,15 +1376,25 @@ async function openChat(conversationId) {
   if (!waConnected) return;
   chatState.conversationId = conversationId;
   chatState.sinceId = 0; // recarga completa del historial
+  chatState.hasMoreHistory = false;
+  chatState.oldestTs = null;
+  chatState.oldestId = null;
+  chatState.loadingOlder = false;
   delete chatState.unread[conversationId];
   updateUnreadBadge();
   loadChatList();
-  const conv = chatState.conversations.find((c) => c.id === conversationId);
+  const conv =
+    chatState.conversations.find((c) => c.id === conversationId) ||
+    (chatState.activeConv && chatState.activeConv.id === conversationId ? chatState.activeConv : null);
+  chatState.activeConv = conv || null;
   document.getElementById('chat-header').textContent = conv
     ? chatNombre(conv)
     : `Conversación ${conversationId}`;
   const sub = document.getElementById('chat-sub');
   sub.textContent = conv && conv.customer_phone ? `📱 ${conv.customer_phone}` : '';
+  const container = document.getElementById('chat-messages');
+  if (container) container.innerHTML = '<p class="chat-empty">Cargando mensajes…</p>';
+  updateHistoryBar();
   syncChatMode();
   syncChatExtras();
   await refreshChatMessages();
@@ -1200,37 +1404,126 @@ async function refreshChatMessages() {
   if (!waConnected || !chatState.conversationId) return;
   const container = document.getElementById('chat-messages');
   if (!container) return;
+  const conversationId = chatState.conversationId;
   try {
+    if (chatState.sinceId === 0) {
+      // Carga inicial del chat: ultimos 60 mensajes (paginado en el servidor)
+      // con indicador de si existen mensajes anteriores.
+      const data = await apiFetch(
+        `/api/messages?conversation_id=${conversationId}&paged=1&limit=60`
+      );
+      if (!waConnected || chatState.conversationId !== conversationId) return;
+      const items = Array.isArray(data) ? data : data && Array.isArray(data.items) ? data.items : [];
+      chatState.hasMoreHistory =
+        data && !Array.isArray(data) && typeof data === 'object'
+          ? data.hasMore === true
+          : items.length >= 60;
+      chatState.oldestTs = items.length ? items[0].created_at || null : null;
+      chatState.oldestId = items.length ? items[0].id || null : null;
+      if (!items.length) {
+        container.innerHTML = '<p class="chat-empty">Sin mensajes.</p>';
+        updateHistoryBar();
+        return;
+      }
+      container.innerHTML = items.map(chatBubbleHtml).join('');
+      bindBubbleActions(container);
+      container.scrollTop = container.scrollHeight;
+      chatState.sinceId = items[items.length - 1].id;
+      updateHistoryBar();
+      return;
+    }
     // Polling incremental: con since_id solo llegan los mensajes nuevos
     // (recupera lo perdido tras una desconexion consultando el historial
     // persistido, y la dedup por id evita repetidos).
-    const url =
-      chatState.sinceId > 0
-        ? `/api/messages?conversation_id=${chatState.conversationId}&since_id=${chatState.sinceId}&limit=100`
-        : `/api/messages?conversation_id=${chatState.conversationId}&limit=200`;
-    const fresh = await apiFetch(url);
+    const fresh = await apiFetch(
+      `/api/messages?conversation_id=${conversationId}&since_id=${chatState.sinceId}&limit=100`
+    );
+    if (!waConnected || chatState.conversationId !== conversationId) return;
     const messages = fresh || [];
     if (!messages.length) return;
-    if (chatState.sinceId === 0) {
-      container.innerHTML = messages.map(chatBubbleHtml).join('') || '<p class="chat-empty">Sin mensajes.</p>';
-      bindBubbleActions(container);
-      container.scrollTop = container.scrollHeight;
-    } else {
-      const yaVistos = new Set(
-        Array.from(container.querySelectorAll('[data-msg]')).map((el) => Number(el.dataset.msg))
-      );
-      const nuevos = messages.filter((m) => !yaVistos.has(m.id));
-      if (!nuevos.length) return;
-      const cercaDelFinal = container.scrollHeight - container.scrollTop - container.clientHeight < 120;
-      container.insertAdjacentHTML('beforeend', nuevos.map(chatBubbleHtml).join(''));
-      bindBubbleActions(container);
-      if (cercaDelFinal) container.scrollTop = container.scrollHeight;
+    const yaVistos = new Set(
+      Array.from(container.querySelectorAll('[data-msg]')).map((el) => Number(el.dataset.msg))
+    );
+    const nuevos = messages.filter((m) => !yaVistos.has(Number(m.id)));
+    if (!nuevos.length) {
+      chatState.sinceId = messages[messages.length - 1].id;
+      return;
     }
+    const cercaDelFinal = container.scrollHeight - container.scrollTop - container.clientHeight < 120;
+    container.insertAdjacentHTML('beforeend', nuevos.map(chatBubbleHtml).join(''));
+    bindBubbleActions(container);
+    if (cercaDelFinal) container.scrollTop = container.scrollHeight;
     chatState.sinceId = messages[messages.length - 1].id;
+    const conv = chatConv();
+    for (const m of nuevos) {
+      if (m.direction !== 'INBOUND') continue;
+      const texto =
+        m.content ||
+        (['IMAGE', 'VIDEO', 'AUDIO', 'DOCUMENT', 'STICKER'].includes(m.media_kind)
+          ? `📎 ${m.media_kind}`
+          : 'Nuevo mensaje');
+      notifyIncomingMessage(texto, `Mensaje de ${chatNombre(conv)}`, { conversationId });
+    }
   } catch (err) {
+    if (err && err.status === 409) {
+      handleChatSessionConflict();
+      return;
+    }
     // Error de red momentaneo: el proximo tick reintenta (la BD es la fuente
     // de verdad, no se pierde nada).
     console.warn('chat refresh:', err.message);
+  }
+}
+
+// Carga la pagina anterior del historial (mensajes mas viejos que el primero
+// visible) sin perder la posicion de lectura.
+async function loadOlderMessages() {
+  if (!waConnected || !chatState.conversationId || chatState.loadingOlder || !chatState.hasMoreHistory) return;
+  if (!chatState.oldestTs || !chatState.oldestId) return;
+  const container = document.getElementById('chat-messages');
+  if (!container) return;
+  const conversationId = chatState.conversationId;
+  chatState.loadingOlder = true;
+  updateHistoryBar();
+  try {
+    const params = new URLSearchParams({
+      conversation_id: String(conversationId),
+      paged: '1',
+      limit: '60',
+      before_ts: String(chatState.oldestTs),
+      before_id: String(chatState.oldestId),
+    });
+    const data = await apiFetch(`/api/messages?${params.toString()}`);
+    if (!waConnected || chatState.conversationId !== conversationId) return;
+    const items = Array.isArray(data) ? data : data && Array.isArray(data.items) ? data.items : [];
+    const existing = new Set(
+      Array.from(container.querySelectorAll('[data-msg]')).map((el) => Number(el.dataset.msg))
+    );
+    const older = items.filter((m) => !existing.has(Number(m.id)));
+    const prevHeight = container.scrollHeight;
+    const prevTop = container.scrollTop;
+    if (older.length) {
+      container.insertAdjacentHTML('afterbegin', older.map(chatBubbleHtml).join(''));
+      bindBubbleActions(container);
+      container.scrollTop = container.scrollHeight - prevHeight + prevTop;
+    }
+    if (items.length) {
+      chatState.oldestTs = items[0].created_at || chatState.oldestTs;
+      chatState.oldestId = items[0].id || chatState.oldestId;
+    }
+    chatState.hasMoreHistory =
+      data && !Array.isArray(data) && typeof data === 'object'
+        ? data.hasMore === true
+        : items.length >= 60;
+  } catch (err) {
+    if (err && err.status === 409) {
+      handleChatSessionConflict();
+      return;
+    }
+    chatToast(`No se pudieron cargar los mensajes anteriores: ${err.message}`, 'error');
+  } finally {
+    chatState.loadingOlder = false;
+    updateHistoryBar();
   }
 }
 
@@ -1346,18 +1639,13 @@ async function sendPanelMessage(text) {
     input.value = '';
     dismissChatAi();
     // El mensaje ya esta en WhatsApp: lo agrego al chat sin esperar al poll.
-    const container = document.getElementById('chat-messages');
-    const yaVisto = Array.from(container.querySelectorAll('[data-msg]')).some(
-      (el) => Number(el.dataset.msg) === message.id
-    );
-    if (!yaVisto && message && message.id) {
-      container.insertAdjacentHTML('beforeend', chatBubbleHtml(message));
-      bindBubbleActions(container);
-      container.scrollTop = container.scrollHeight;
-      if (message.id > chatState.sinceId) chatState.sinceId = message.id;
-    }
+    appendOutgoingMessage(message);
     loadChatList();
   } catch (err) {
+    if (err && err.status === 409) {
+      handleChatSessionConflict();
+      return;
+    }
     alert(`No se pudo enviar: ${err.message}`);
   } finally {
     chatState.sending = false;
@@ -1425,7 +1713,11 @@ async function requestSummary() {
 async function setCustomerAiMode(customerId, paused) {
   if (!customerId) return;
   const wantPaused = paused === true;
-  const prevConv = chatState.conversations.find((c) => c.customer_id === customerId);
+  const prevConv =
+    chatState.conversations.find((c) => c.customer_id === customerId) ||
+    (chatState.activeConv && Number(chatState.activeConv.customer_id) === Number(customerId)
+      ? chatState.activeConv
+      : null);
   const previous = prevConv ? prevConv.customer_ai_paused === true : false;
   const seq = ++chatState.modeSeq;
   chatState.modeOverrides[customerId] = { paused: wantPaused, seq, pending: true };
@@ -1434,6 +1726,9 @@ async function setCustomerAiMode(customerId, paused) {
     chatState.conversations.forEach((c) => {
       if (c.customer_id === customerId) c.customer_ai_paused = value;
     });
+    if (chatState.activeConv && Number(chatState.activeConv.customer_id) === Number(customerId)) {
+      chatState.activeConv.customer_ai_paused = value;
+    }
     const cached = funnelCache.customers.find((c) => c.id === customerId);
     if (cached) cached.ai_paused = value;
     syncChatMode();
@@ -1463,7 +1758,7 @@ async function setCustomerAiMode(customerId, paused) {
 }
 
 async function changeChatMode(value) {
-  const conv = chatState.conversations.find((c) => c.id === chatState.conversationId);
+  const conv = chatConv();
   if (!conv || !conv.customer_id) return;
   await setCustomerAiMode(conv.customer_id, value === 'HUMAN');
 }
@@ -1471,7 +1766,7 @@ async function changeChatMode(value) {
 // Cierre de conversacion (menu "Marcar como cerrada"): es ciclo de vida, no
 // cambia el modo de atencion del cliente.
 async function closeConversation() {
-  const conv = chatState.conversations.find((c) => c.id === chatState.conversationId);
+  const conv = chatConv();
   if (!conv) return;
   try {
     await apiFetch(`/api/conversations/${conv.id}`, {
@@ -1520,7 +1815,12 @@ const MAX_CHAT_FILE_BYTES = 3 * 1024 * 1024; // 3 MB (base64 -> ~4 MB)
 let cameraStream = null;
 
 function chatConv() {
-  return chatState.conversations.find((c) => c.id === chatState.conversationId) || null;
+  const direct = chatState.conversations.find((c) => c.id === chatState.conversationId);
+  if (direct) return direct;
+  if (chatState.activeConv && chatState.activeConv.id === chatState.conversationId) {
+    return chatState.activeConv;
+  }
+  return null;
 }
 
 function chatToast(message, type = 'success') {
@@ -1583,6 +1883,8 @@ function appendOutgoingMessage(message) {
     (el) => Number(el.dataset.msg) === message.id
   );
   if (yaVisto) return;
+  const vacio = container.querySelector('.chat-empty');
+  if (vacio) vacio.remove();
   container.insertAdjacentHTML('beforeend', chatBubbleHtml(message));
   bindBubbleActions(container);
   container.scrollTop = container.scrollHeight;
@@ -2048,11 +2350,17 @@ function bindChatExtras() {
 (function initChatEvents() {
   const search = document.getElementById('chat-search');
   if (search) {
+    // Busqueda en el servidor con debounce (300 ms) para no disparar una
+    // peticion por cada tecla.
+    let searchTimer = null;
     search.addEventListener('input', () => {
       chatState.filter = search.value;
-      loadChatList();
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => loadChatList(), 300);
     });
   }
+  const btnOlder = document.getElementById('chat-load-older');
+  if (btnOlder) btnOlder.addEventListener('click', loadOlderMessages);
   const form = document.getElementById('chat-form');
   if (form) {
     form.addEventListener('submit', (e) => {
@@ -2066,7 +2374,7 @@ function bindChatExtras() {
   const stage = document.getElementById('chat-stage');
   if (stage) {
     stage.addEventListener('change', () => {
-      const conv = chatState.conversations.find((c) => c.id === chatState.conversationId);
+      const conv = chatConv();
       if (conv) setCustomerStage(conv.customer_id, stage.value);
     });
   }
@@ -2084,8 +2392,10 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     // Al abrir la pestaña solo se consultan chats si hay una sesion conectada.
     if (btn.dataset.tab === 'tab-chat' && waConnected) {
+      ensureNotificationPermission();
       loadChatList();
       loadQuickReplies();
+      refreshChatMessages();
     }
   });
 });
@@ -2098,7 +2408,7 @@ setInterval(() => {
   // Sin sesion activa no se consulta lista, mensajes ni ticks.
   if (!waConnected) return;
   chatState.tick += 1;
-  if (chatState.tick % 3 === 1) loadChatList();
+  if (chatState.tick % 2 === 1) loadChatList();
   refreshChatMessages();
   // Ticks (enviado/entregado/leido): se actualizan sin recargar el historial.
   refreshChatStatuses();
@@ -2122,6 +2432,9 @@ async function setCustomerStage(customerId, stage) {
     });
     const conv = chatState.conversations.find((c) => c.customer_id === customerId);
     if (conv) conv.customer_funnel_stage = stage;
+    if (chatState.activeConv && Number(chatState.activeConv.customer_id) === Number(customerId)) {
+      chatState.activeConv.customer_funnel_stage = stage;
+    }
     const cached = funnelCache.customers.find((c) => c.id === customerId);
     if (cached) cached.funnel_stage = stage;
     syncChatExtras();
@@ -2190,7 +2503,7 @@ function toastFunnel(msg) {
 let crmCustomerId = null;
 
 function syncChatExtras() {
-  const conv = chatState.conversations.find((c) => c.id === chatState.conversationId);
+  const conv = chatConv();
   const stageSel = document.getElementById('chat-stage');
   const btnPin = document.getElementById('btn-pin');
   if (stageSel) {
@@ -2350,7 +2663,7 @@ async function loadQuickReplies() {
       chip.addEventListener('click', () => {
         const bodies = JSON.parse(bar.dataset.bodies || '[]');
         const raw = bodies[Number(chip.dataset.qr)] || '';
-        const conv = chatState.conversations.find((c) => c.id === chatState.conversationId);
+        const conv = chatConv();
         const nombre = String((conv && conv.customer_name) || '').split(/\s+/)[0] || '';
         const input = document.getElementById('chat-input');
         input.value = raw.replace(/\{\{\s*nombre\s*\}\}/gi, nombre);
@@ -2367,7 +2680,7 @@ async function loadQuickReplies() {
 // Anclar / desanclar la conversacion abierta (queda primera en bandeja).
 // ---------------------------------------------------------------------
 async function togglePin() {
-  const conv = chatState.conversations.find((c) => c.id === chatState.conversationId);
+  const conv = chatConv();
   if (!conv) return;
   try {
     await apiFetch(`/api/conversations/${conv.id}`, {

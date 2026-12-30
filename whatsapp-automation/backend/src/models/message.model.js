@@ -49,6 +49,8 @@ async function create({
   mediaData = null,
   mediaKind = null,
   mediaMeta = null,
+  createdAt = null,
+  sentAt = null,
 }) {
   // STICKER viola el CHECK de la BD (solo acepta tipos conocidos): se guarda
   // como OTHER y media_kind conserva el tipo real para la UI. VIEW_ONCE usa
@@ -67,8 +69,8 @@ async function create({
   const { rows } = await pool.query(
     `INSERT INTO messages
       (conversation_id, customer_id, direction, message_type, content, external_message_id, status,
-       media_url, media_key, media_mime, media_kind, media_data, media_meta)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+       media_url, media_key, media_mime, media_kind, media_data, media_meta, created_at, sent_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, COALESCE($14::timestamptz, NOW()), $15::timestamptz)
      ON CONFLICT (external_message_id) DO NOTHING
      RETURNING ${READ_COLS}`,
     [
@@ -85,6 +87,8 @@ async function create({
       kind,
       bytes,
       mediaMeta || null,
+      createdAt || null,
+      sentAt || null,
     ]
   );
   if (rows[0]) return rows[0];
@@ -146,10 +150,34 @@ async function remove(id) {
   return rowCount > 0;
 }
 
+// Ultimos `limit` mensajes (con offset hacia atras), devueltos en orden
+// cronologico. Antes se hacia ASC con LIMIT/OFFSET: con mas de 200 mensajes
+// el panel abria el chat en los mensajes MAS ANTIGUOS y no en los recientes.
 async function listByConversation(conversationId, { limit = 100, offset = 0 } = {}) {
   const { rows } = await pool.query(
-    `SELECT ${READ_COLS} FROM messages WHERE conversation_id = $1 ORDER BY created_at ASC, id ASC LIMIT $2 OFFSET $3`,
+    `SELECT ${READ_COLS} FROM (
+       SELECT ${READ_COLS} FROM messages
+        WHERE conversation_id = $1
+        ORDER BY created_at DESC, id DESC
+        LIMIT $2 OFFSET $3
+     ) t ORDER BY created_at ASC, id ASC`,
     [conversationId, limit, offset]
+  );
+  return rows;
+}
+
+// Pagina anterior del historial (boton "cargar mensajes anteriores"): los
+// mensajes inmediatamente mas viejos que el cursor (created_at, id), en orden
+// descendente para que el controller sepa si hay mas y luego los invierta.
+async function listBefore(conversationId, { limit = 50, beforeTs = null, beforeId = null } = {}) {
+  const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 200);
+  const { rows } = await pool.query(
+    `SELECT ${READ_COLS} FROM messages
+      WHERE conversation_id = $1
+        AND ($3::timestamptz IS NULL OR (created_at, id) < ($3::timestamptz, $4::int))
+      ORDER BY created_at DESC, id DESC
+      LIMIT $2`,
+    [conversationId, safeLimit, beforeTs || null, beforeId || null]
   );
   return rows;
 }
@@ -220,6 +248,7 @@ module.exports = {
   listStatuses,
   remove,
   listByConversation,
+  listBefore,
   listSince,
   countByConversation,
   list,
